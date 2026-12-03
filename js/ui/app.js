@@ -77,8 +77,8 @@ function cameraCfg(focusDist) {
 function camNow() { try { return engine.camera(cameraCfg(S.focus.mode === 'manual' ? S.focus.dist : (R?.focusUsed || 2000))); } catch (e) { console.warn(e); return null; } }
 function getScene(cam) {
   if (S.scene.kind === '3d') {
-    const key = JSON.stringify(['3d', S.scene.id, S.scene.params]);
-    if (sceneCache.key !== key) sceneCache = { key, scene: buildScene3D(S.scene.id, S.scene.params) };
+    const key = JSON.stringify(['3d', S.scene.id, S.scene.params, SCENES3D[S.scene.id].upload ? S.uploadId || 0 : 0]);
+    if (sceneCache.key !== key) sceneCache = { key, scene: buildScene3D(S.scene.id, S.scene.params, { image: S.upload }) };
     return sceneCache.scene;
   }
   const k = cam.k, b = S.body;
@@ -119,7 +119,10 @@ async function render(quality) {
     else if (S.focus.mode === 'auto') {
       if (scene.type === '3d') {
         const v = scene.views[S.scene.view];
-        focusDist = await engine.probe({ camera: cameraCfg(2000), scene, pose }, S.focus.u, S.focus.v);
+        // a viewpoint can name its subject distance; a tap on the photo overrides it
+        const moved = v ? Math.hypot(pose.pos[0] - v.pos[0], pose.pos[1] - v.pos[1], pose.pos[2] - v.pos[2]) : Infinity;
+        if (!S.focus.tapped && v?.focus && moved < 0.1 * v.focus) focusDist = v.focus;
+        else focusDist = await engine.probe({ camera: cameraCfg(2000), scene, pose }, S.focus.u, S.focus.v);
         if (!isFinite(focusDist) || focusDist <= 0) focusDist = v?.focus || 1e7;
         focusDist = Math.min(1e7, focusDist);
       } else focusDist = scene.focusDist || 2000;
@@ -334,7 +337,7 @@ function tap(cx, cy) {
     msg = `Brightness here: ${fmtNits(Y)} cd/m² · ${fmtDist(dz)} away`;
   }
   if (S.focus.mode === 'auto' && !S.pinhole.on) {
-    S.focus.u = u; S.focus.v = v;
+    S.focus.u = u; S.focus.v = v; S.focus.tapped = true;
     toast(msg ? `Focusing here. ${msg}` : 'Focusing here', 3200);
     changed(true);
   } else if (msg) toast(msg, 3200);
@@ -678,13 +681,25 @@ panel('look', 'Processing & colour', () => {
   ];
 });
 
+function uploadInput(label) {
+  const inp = el('input', { type: 'file', accept: 'image/*', 'aria-label': 'Choose a photo' });
+  inp.addEventListener('change', async () => {
+    const f = inp.files[0]; if (!f) return;
+    const bmp = await createImageBitmap(f);
+    const s = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+    S.upload = drawTex(Math.round(bmp.width * s), Math.round(bmp.height * s), (c, w, h) => c.drawImage(bmp, 0, 0, w, h));
+    S.uploadId = (S.uploadId || 0) + 1;
+    changed(true);
+  });
+  return el('div', { class: 'row' }, el('span', { class: 'lab' }, label), inp);
+}
 panel('scene', 'Scene', () => {
   const out = [];
   const opts = [...Object.entries(SCENES3D).map(([k, s]) => [`3d:${k}`, s.name, '3D worlds (look around)']), ...SCENES.map((s) => [`2d:${s.id}`, s.name, 'Flat test scenes'])];
-  out.push(select({ label: 'Scene', options: opts, get: () => `${S.scene.kind}:${S.scene.id}`, set: (v) => { const [k, id] = v.split(':'); S.scene = { kind: k, id, params: {}, view: 0 }; S.pose = null; S.crop = null; S.focus.u = 0.5; S.focus.v = 0.5; refreshPanel('scene'); } }));
+  out.push(select({ label: 'Scene', options: opts, get: () => `${S.scene.kind}:${S.scene.id}`, set: (v) => { const [k, id] = v.split(':'); S.scene = { kind: k, id, params: {}, view: 0 }; S.pose = null; S.crop = null; S.focus.u = 0.5; S.focus.v = 0.5; S.focus.tapped = false; refreshPanel('scene'); } }));
   if (S.scene.kind === '3d') {
     const sc = SCENES3D[S.scene.id];
-    let built = null; try { built = sceneCache.key.includes(S.scene.id) ? sceneCache.scene : null; } catch { /* */ }
+    let built = null; try { built = getScene(); } catch (e) { console.warn(e); }
     for (const [k, p] of Object.entries(sc.params)) {
       const get = () => S.scene.params[k] ?? p.value, set = (v) => { S.scene.params[k] = v; };
       if (p.type === 'select') out.push(select({ label: p.label, options: Object.entries(p.options), get, set }));
@@ -692,8 +707,9 @@ panel('scene', 'Scene', () => {
       else if (p.type === 'range' || p.type === 'log') out.push(slider({ label: p.label, min: p.min, max: p.max, step: p.step, log: p.type === 'log', get, set, show: (v) => fmt(v) }));
     }
     const views = built?.views || [];
-    if (views.length) out.push(chips(views.map((v, i) => [i, v.name]), () => S.scene.view, (v) => { S.scene.view = +v; S.pose = null; S.focus.u = 0.5; S.focus.v = 0.5; }, 'Viewpoints'));
+    if (views.length) out.push(chips(views.map((v, i) => [i, v.name]), () => S.scene.view, (v) => { S.scene.view = +v; S.pose = null; S.focus.u = 0.5; S.focus.v = 0.5; S.focus.tapped = false; }, 'Viewpoints'));
     (built?.notes || []).forEach((t) => out.push(note(t)));
+    if (sc.upload) out.push(uploadInput('Your photo (pick "Your photo" above to show it on the screen)'));
     out.push(note('Drag the photo to look around, scroll or pinch to zoom, tap to focus and read the brightness there. Keys W A S D walk, Q E go down/up; or use the arrows on the photo.'));
   } else {
     const sc = SCENES.find((s) => s.id === S.scene.id);
@@ -704,17 +720,7 @@ panel('scene', 'Scene', () => {
       else if (p.type === 'bool') out.push(toggle({ label: p.label, get, set }));
       else out.push(slider({ label: p.label, min: p.min, max: p.max, step: p.step, log: p.type === 'log', get, set, show: (v) => fmt(v) }));
     }
-    if (S.scene.id === 'upload') {
-      const inp = el('input', { type: 'file', accept: 'image/*', 'aria-label': 'Choose a photo' });
-      inp.addEventListener('change', async () => {
-        const f = inp.files[0]; if (!f) return;
-        const bmp = await createImageBitmap(f);
-        const s = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
-        S.upload = drawTex(Math.round(bmp.width * s), Math.round(bmp.height * s), (c, w, h) => c.drawImage(bmp, 0, 0, w, h));
-        changed(true);
-      });
-      out.push(el('div', { class: 'row' }, el('span', { class: 'lab' }, 'Your photo'), inp));
-    }
+    if (S.scene.id === 'upload') out.push(uploadInput('Your photo'));
   }
   return out;
 });
@@ -851,4 +857,4 @@ function build() {
 applyPreset('phone');
 build();
 changed(true);
-window.__lab = { S, engine, render, get R() { return R; } };
+window.__lab = { S, engine, render, applyPreset: (id) => { applyPreset(id); refreshAll(); }, get R() { return R; } };

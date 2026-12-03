@@ -81,6 +81,64 @@ function usedComps(layer) {
   return [...s].sort((a, b) => a - b);
 }
 
+/**
+ * Push-pull hole filling of a premultiplied layer {0..C-1: colour, alpha}: coarser averages are composited under
+ * each finer level, so gaps up to ~2^levels pixels take the colour of their surroundings (alpha rises to match).
+ */
+function pushPullFill(e, C, w, h, levels, mask) {
+  const lv = [{ w, h, P: Array.from({ length: C }, (_, c) => e[c]), A: e.alpha }];
+  for (let l = 1; l <= levels; l++) {
+    const f = lv[l - 1], W = Math.max(1, Math.ceil(f.w / 2)), H = Math.max(1, Math.ceil(f.h / 2));
+    const P = Array.from({ length: C }, () => new Float32Array(W * H)), A = new Float32Array(W * H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      let n = 0; const o = y * W + x;
+      for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
+        const xx = 2 * x + dx, yy = 2 * y + dy;
+        if (xx >= f.w || yy >= f.h) continue;
+        const q = yy * f.w + xx; n++;
+        A[o] += Math.min(1, Math.max(0, f.A[q]));
+        for (let c = 0; c < C; c++) if (f.P[c]) P[c][o] += f.P[c][q];
+      }
+      A[o] /= n; for (let c = 0; c < C; c++) P[c][o] /= n;
+    }
+    lv.push({ w: W, h: H, P, A });
+  }
+  for (let l = levels - 1; l >= 0; l--) {
+    const f = lv[l], g = lv[l + 1];
+    const last = l === 0;
+    const outP = last ? f.P.map((p) => p && Float32Array.from(p)) : f.P, outA = last ? Float32Array.from(f.A) : f.A;
+    for (let y = 0; y < f.h; y++) for (let x = 0; x < f.w; x++) {
+      const q = y * f.w + x, a = Math.min(1, Math.max(0, f.A[q]));
+      if (a >= 0.999) continue;
+      const gq = Math.min(g.h - 1, y >> 1) * g.w + Math.min(g.w - 1, x >> 1);
+      const ga = g.A[gq];
+      if (ga <= 1e-6) continue;
+      // the final level only fills what the mask allows (coarse levels stay full so the colour can travel)
+      const mk = last && mask ? mask[q] : 1;
+      if (mk <= 0) continue;
+      outA[q] = a + (1 - a) * Math.min(1, ga) * mk;
+      const s = (1 - a) * Math.min(1, ga) * mk / ga;
+      for (let c = 0; c < C; c++) if (f.P[c]) outP[c][q] = f.P[c][q] + s * g.P[c][gq];
+    }
+    if (last) { for (let c = 0; c < C; c++) if (e[c]) e[c] = outP[c]; e.alpha = outA; }
+  }
+}
+/** Fill mask from the pinhole occlusion by nearer layers. The tracer's layers are visibility-normalised, so a layer
+ * only has a hole where nearer ones hid (almost) all of the pixel: 0 below 90 %, 1 above 98 %, dilated by r px
+ * (the layer's own blur softens its hole edges by about that much). */
+function occlMask(An, w, h, r) {
+  const m = new Float32Array(w * h), t = new Float32Array(w * h);
+  for (let q = 0; q < w * h; q++) m[q] = Math.min(1, Math.max(0, (An[q] - 0.9) / 0.08));
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let v = 0; for (let d = Math.max(0, x - r); d <= Math.min(w - 1, x + r); d++) v = Math.max(v, m[y * w + d]);
+    t[y * w + x] = v;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let v = 0; for (let d = Math.max(0, y - r); d <= Math.min(h - 1, y + r); d++) v = Math.max(v, t[d * w + x]);
+    m[y * w + x] = v;
+  }
+  return m;
+}
 function sceneHasFlicker3d(scene) {
   return scene.lights.some((l) => l.flicker) || scene.materials.some((m) => m.flicker);
 }
@@ -589,7 +647,7 @@ export class Engine {
     const tjob = {
       gather: { gi0, gj0, gw, gh, gP, gE: gEs, gOK },
       grid: { N: G.N, q: G.q, x0: G.x0, y0: G.y0, k }, cols: [ti0, ti1], cam: pose, SS: Q.SS, W, bins: { uMin: uLo, du, n: nB },
-      gatherStep: Q.gatherStep, gatherRays: Q.gatherRays, bounces: Q.bounces, rowTiming: ex.rowTiming, maxDepth: Q.maxDepth, nShadow: Q.nShadow, nRect: Q.nRect, nRough: Q.nRough, seed: cfg.seed || 1,
+      gatherStep: Q.gatherStep, gatherRays: Q.gatherRays, bounces: Q.bounces, rowTiming: ex.rowTiming, maxDepth: Math.max(Q.maxDepth, Math.min(24, scene.depth || 0)), nShadow: Q.nShadow, nRect: Q.nRect, nRough: Q.nRough, seed: cfg.seed || 1,
     };
     let done = 0;
     const traces = [];
@@ -604,6 +662,7 @@ export class Engine {
     // ---- image each (bin, channel)
     const groups = Math.max(1, Math.floor(this.pool.size / C));
     const tasks = [];
+    const pin = new Map(); // per-bin pinhole coverage (visibility-normalised), for the partial-occlusion fill mask
     let ldone = 0;
     for (let b = 0; b < nB; b++) {
       let n = 0;
@@ -611,6 +670,7 @@ export class Engine {
       if (!n) continue;
       const idx = new Int32Array(n), alpha = new Float32Array(n);
       { let o = 0; for (const p of parts) { idx.set(p[b].idx, o); alpha.set(p[b].alpha, o); o += p[b].n; } }
+      pin.set(b, { idx, alpha });
       for (let c = 0; c < C; c++) {
         const vals = new Float32Array(n * nb);
         let o = 0;
@@ -621,7 +681,7 @@ export class Engine {
         }
         const ljob = { ...job, bands: bandSamples[c], alphaBand: alphaBand[c], d: Math.min(1e9, binDepth(b)), recs: { n, idx: c === 0 ? idx : idx.slice(), alpha: c === 0 ? alpha : alpha.slice(), vals } };
         const wk = (c % this.pool.size) + C * (b % groups);
-        tasks.push(this.pool.run('layer3d', { job: ljob, c, withAlpha: b > 0 && c === 0 }, { worker: wk, gen, transfer: [vals.buffer] }).then((r) => {
+        tasks.push(this.pool.run('layer3d', { job: ljob, c, withAlpha: c === 0 }, { worker: wk, gen, transfer: [vals.buffer] }).then((r) => {
           ldone++; onProgress(`Optics: depth layer ${b + 1}/${nB}`, 0.5 + 0.3 * (ldone / (nB * C)));
           return { b, c, r };
         }));
@@ -639,12 +699,45 @@ export class Engine {
       stats[c] = { eta: r.eta };
     }
     const order = [...byBin.keys()].sort((p, q) => p - q);
+    // Partial occlusion: a lens sees "around" a defocused foreground object by up to its blur radius, so a farther
+    // layer's holes (where a nearer object hid it from the pinhole camera ray) are filled from its own surroundings,
+    // out to the largest blur radius of the layers in front. Opaque in-focus foregrounds still cover the fill.
+    // Only pixels that nearer layers hid from the pinhole ray are filled (not the open gaps of a mesh's own layer).
+    const blurR = (b) => (Dep * k * Math.abs(1 / binDepth(b) - uf)) / G.q / 2;
+    // A surface between two bin centres is dithered over both, so the adjacent nearer bin is the same surface (or one
+    // at practically the same depth): it is not counted as an occluder to see around.
+    let A = new Float32Array(nPix), Aprev = new Float32Array(nPix), lastB = -1;
+    const occl = new Map();
+    for (let n = order.length - 1; n >= 0; n--) {
+      const b = order[n], pb = pin.get(b);
+      occl.set(b, lastB === b + 1 ? Aprev : Float32Array.from(A));
+      Aprev = Float32Array.from(A);
+      lastB = b;
+      if (!pb) continue;
+      for (let r = 0; r < pb.idx.length; r++) {
+        const i = (pb.idx[r] % G.N) - fi0, j = Math.floor(pb.idx[r] / G.N) - fj0;
+        if (i < 0 || j < 0 || i >= G.rw || j >= G.rh) continue;
+        const q = j * G.rw + i;
+        A[q] = Math.min(1, A[q] + pb.alpha[r] * (1 - A[q]));
+      }
+    }
     order.forEach((b, n) => {
+      const e = byBin.get(b);
+      if (!e.alpha) return;
+      // the hidden part is needed out to the larger of the occluders' blur (seen around them) and this layer's own
+      // blur (its defocused image reaches behind the occluder's edge)
+      let rMax = blurR(b);
+      for (let m = n + 1; m < order.length; m++) rMax = Math.max(rMax, blurR(order[m]));
+      if (rMax < 1.5) return;
+      const levels = Math.min(7, Math.ceil(Math.log2(rMax + 1)));
+      pushPullFill(e, C, G.rw, G.rh, levels, occlMask(occl.get(b), G.rw, G.rh, Math.ceil(blurR(b)) + 1));
+    });
+    order.forEach((b) => {
       const e = byBin.get(b), a = e.alpha;
       for (let c = 0; c < C; c++) {
         const img = e[c], o = chans[c];
         if (!img) continue;
-        if (n === 0 || !a) for (let q = 0; q < nPix; q++) o[q] += img[q];
+        if (!a) for (let q = 0; q < nPix; q++) o[q] += img[q];
         else for (let q = 0; q < nPix; q++) o[q] = o[q] * (1 - Math.min(1, Math.max(0, a[q]))) + img[q];
       }
     });

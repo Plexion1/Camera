@@ -718,12 +718,13 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
     const sx = px + dx * EPS, sy = py + dy * EPS, sz = pz + dz * EPS;
     const sv = [cov, nx, ny, nz, px, py, pz];
     const saveP = { ...P }, saveFP = { ...FP }, saveH = { ...H };
-    if (cw > 0) traceRay(sx, sy, sz, dx, dy, dz, auxP, wt, L2, cw * (1 - cov), depth, kind);
-    else { const w2 = take(); for (let k = 0; k < M; k++) w2[k] = wt[k] * (1 - cov); traceRay(sx, sy, sz, dx, dy, dz, auxP, w2, L2, 0, depth, kind); sp--; }
+    // records are premultiplied by the fraction of the sample they cover (their coverage goes to REC_A), so the
+    // layer compositor can un-occlude what is behind a defocused fence / mesh / leaf
+    { const w2 = take(); for (let k = 0; k < M; k++) w2[k] = wt[k] * (1 - cov); traceRay(sx, sy, sz, dx, dy, dz, auxP, w2, L2, cw > 0 ? cw * (1 - cov) : 0, depth, kind); sp--; }
     Object.assign(P, saveP); Object.assign(FP, saveFP); Object.assign(H, saveH);
     void sv;
     cwS = cw * cov;
-    if (cw === 0) { wS = take(); for (let k = 0; k < M; k++) wS[k] = wt[k] * cov; }
+    wS = take(); for (let k = 0; k < M; k++) wS[k] = wt[k] * cov;
   }
   const start = nRec;
   const Lsurf = take();
@@ -805,7 +806,7 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
       const n = m.ior, eta = entering ? 1 / n : n;
       const cosI = -(dx * gnx + dy * gny + dz * gnz);
       let R = entering ? fresnel(cosI, n) : fresnelInside(cosI, n);
-      if (m.splitR !== undefined && entering && (m.splitFace === undefined || m.splitFace === hface)) R = m.splitR;
+      if (m.splitR !== undefined && (entering || m.splitBoth) && (m.splitFace === undefined || m.splitFace === hface)) R = m.splitR;
       if (m.arR !== undefined) R = Math.min(R, m.arR + 0 * R);
       const k = 1 - eta * eta * (1 - cosI * cosI);
       if (k < 0) R = 1;
@@ -827,8 +828,11 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
     }
   } else if (m.kind === 'emit') { /* emission only */ }
   const r0 = pushRec(z, Lsurf, isLightObj, kind);
+  // see-through patterns are made of thin wires / threads: convex cylinders whose reflections form a virtual image
+  // within r/2 of the wire (not at the flat-mirror depth), so the whole subtree belongs to the wire's own depth
+  if (m.pattern && m.pattern.see) for (let k = start; k < nRec; k++) REC_Z[k] = z;
   sp--; // Lsurf
-  if (cw === 0 && cov < 1) sp--; // wS
+  if (cov < 1) sp--; // wS
   sp--; // emit
   // coverage: the farthest record in this surface's subtree carries the coverage
   if (cwS > 0) {
@@ -1245,6 +1249,17 @@ function quickMedian(a, n) {
 }
 
 /** Indirect-light gather points for global gather indices [gi0,gi1) x [gj0,gj1) (pixel centre = g·G + G/2). */
+/** first opaque hit along a ray (into H): thin glass and see-through meshes / fences / blinds are looked through,
+ *  so screen-space indirect light is gathered on what most of each pixel actually shows */
+function firstOpaque(ox, oy, oz, dx, dy, dz) {
+  for (let pass = 0; pass < 8; pass++) {
+    if (!intersect(ox, oy, oz, dx, dy, dz)) return false;
+    const m = H.ob.m;
+    if (m.kind !== 'glass' && !(m.pattern && m.pattern.see)) return true;
+    ox = H.px + dx * EPS; oy = H.py + dy * EPS; oz = H.pz + dz * EPS;
+  }
+  return true;
+}
 export function gatherGrid(job) {
   const { q, x0, y0, k } = job.grid;
   const B = camBasis(job.cam);
@@ -1260,14 +1275,7 @@ export function gatherGrid(job) {
     let dx = B.f[0] + tx * B.r[0] + ty * B.u[0], dy = B.f[1] + tx * B.r[1] + ty * B.u[1], dz = B.f[2] + tx * B.r[2] + ty * B.u[2];
     const l = Math.hypot(dx, dy, dz); dx /= l; dy /= l; dz /= l;
     sp = 0;
-    // first opaque hit along the ray: thin glass (windows, cover glass) is looked through
-    let ox = B.o[0], oy = B.o[1], oz = B.o[2], hit = false;
-    for (let pass = 0; pass < 6; pass++) {
-      hit = intersect(ox, oy, oz, dx, dy, dz);
-      if (!hit || H.ob.m.kind !== 'glass') break;
-      ox = H.px + dx * EPS; oy = H.py + dy * EPS; oz = H.pz + dz * EPS;
-    }
-    if (!hit) continue;
+    if (!firstOpaque(B.o[0], B.o[1], B.o[2], dx, dy, dz)) continue;
     let nx = H.nx, ny = H.ny, nz = H.nz;
     if (nx * dx + ny * dy + nz * dz > 0) { nx = -nx; ny = -ny; nz = -nz; }
     const m = H.ob.m;
@@ -1309,10 +1317,10 @@ export function traceMeter(job, rowFactorFn) {
   const Eg = new Float64Array(M);
   if (job.gatherRays) for (let gj = 0; gj < gh; gj++) for (let gi = 0; gi < gw; gi++) {
     const d = dir(i0 + gi * G + 0.5, j0 + gj * G + 0.5);
-    if (!intersect(B.o[0], B.o[1], B.o[2], d[0], d[1], d[2])) continue;
+    if (!firstOpaque(B.o[0], B.o[1], B.o[2], d[0], d[1], d[2])) continue;
     let nx = H.nx, ny = H.ny, nz = H.nz;
     if (nx * d[0] + ny * d[1] + nz * d[2] > 0) { nx = -nx; ny = -ny; nz = -nz; }
-    const hp = [H.px, H.py, H.pz, nx, ny, nz, H.t];
+    const hp = [H.px, H.py, H.pz, nx, ny, nz, Math.hypot(H.px - B.o[0], H.py - B.o[1], H.pz - B.o[2])];
     gatherAt(H.px, H.py, H.pz, nx, ny, nz, job.gatherRays, job.bounces || 2, hash32(gi * 7919 + gj * 104729 + (job.seed | 0)), Eg);
     const g = gj * gw + gi;
     gE.set(Eg, g * M); gN.set([nx, ny, nz], g * 3); gOK[g] = 1;

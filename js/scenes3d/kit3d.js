@@ -160,7 +160,7 @@ export class Scene3D {
       type: '3d', id: this.id,
       key: `3d:${this.id}:${JSON.stringify(this.params)}:${Math.random().toString(36).slice(2, 8)}`,
       objects: this.objects, materials: this.materials, textures: this.textures, lights: this.lights,
-      sun: this.sun_, sky: this.sky_, views: this.views, notes: this.notes,
+      sun: this.sun_, sky: this.sky_, views: this.views, notes: this.notes, depth: this.depth || 0,
       illum: this.illum || ILLUMINANTS.D65.spd,
     };
   }

@@ -4,6 +4,7 @@ import { Scene3D, woodTex, noiseTex, brickTex, facadeTex, hex, draw, rng, dirYP 
 import { chartTexture } from '../scenes/chart.js';
 import { COLORCHECKER } from '../scenes/kit.js';
 import { drawUI, drawPhoto, drawText } from '../scenes/art.js';
+import { MORE_SCENES, screenContent } from './more.js';
 
 // ------------------------------------------------------------------------------------------ helpers
 function chartMat(S) { return S.mat({ albedo: [1, 1, 1], tex: S.tex(chartTexture()), coat: { ior: 1.5, rough: 0.35 } }); }
@@ -53,10 +54,11 @@ function leafTex(S) {
 export const SCENES3D = {
   room: {
     name: 'Living room (window, lamps, chart, TV, mirror)',
+    upload: true,
     params: {
       time: { type: 'select', label: 'Time of day', options: { day: 'Sunny day', overcast: 'Overcast', dusk: 'Dusk', night: 'Night (lamps only)' }, value: 'day' },
       lamps: { type: 'bool', label: 'Lamps on', value: true },
-      tv: { type: 'select', label: 'TV shows', options: { photo: 'Photo', ui: 'App UI', bars: 'Colour bars', text: 'Text', off: 'Off' }, value: 'photo' },
+      tv: { type: 'select', label: 'TV shows', options: { photo: 'Photo', upload: 'Your photo', ui: 'App UI', bars: 'Colour bars', text: 'Text', off: 'Off' }, value: 'photo' },
       tvTech: { type: 'select', label: 'TV panel', options: { qdoled: 'QD-OLED', woled: 'WOLED (WRGB)', lcd: 'LCD' }, value: 'qdoled' },
     },
     build(p) {
@@ -105,7 +107,7 @@ export const SCENES3D = {
       if (p.tv !== 'off') {
         S.display([1400, 900, zB - 600], [-8, 0, 0], {
           width: 1210, res: [3840, 2160], tech: p.tvTech || 'qdoled', layout: p.tvTech === 'woled' ? 'woled' : p.tvTech === 'lcd' ? 'rgb-stripe' : 'qdoled',
-          nits: 300, r: 6, draw: tvContent(p.tv || 'photo'),
+          nits: 300, r: 6, draw: p.tv === 'upload' ? screenContent('upload', p._image) : tvContent(p.tv || 'photo'),
         });
       } else S.box([1400, 900, zB - 597], [1240, 712, 6], S.mat({ albedo: '#050505', coat: { ior: 1.5, rough: 0.02 } }), [-8, 0, 0]);
       // mirror on the left wall
@@ -145,10 +147,14 @@ export const SCENES3D = {
   },
 };
 
-export function buildScene3D(id, params) {
+Object.assign(SCENES3D, MORE_SCENES);
+
+/** extra: { image } — the user's uploaded photo (RGBA texture) for screens/prints that show it */
+export function buildScene3D(id, params, extra = {}) {
   const sc = SCENES3D[id];
   const p = {};
   for (const [k, d] of Object.entries(sc.params)) p[k] = params?.[k] ?? d.value;
+  p._image = extra.image || null;
   return sc.build(p);
 }
 export { hex, dirYP };
