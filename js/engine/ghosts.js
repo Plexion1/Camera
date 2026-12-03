@@ -104,25 +104,85 @@ export function computeGhosts(job, sources) {
         if (good) { pts[2 * idx] = RR[0]; pts[2 * idx + 1] = RR[1]; nok++; }
       }
       if (nok < 4) continue;
+      // extended source (a tile of sky / window / screen, a lamp globe, the sun disc): the ghost is the point-source
+      // ghost convolved with the source's image through this ghost path. Its size follows from the ghost's
+      // angular magnification J (sensor mm per unit tan), estimated by tracing a few rays at shifted angles.
+      let bwx = 0, bwy = 0;
+      if (src.ext) {
+        const dT = 2e-3, P5 = [[0, 0], [0.4, 0], [-0.4, 0], [0, 0.4], [0, -0.4]];
+        const land = (o) => P5.map(([u, v]) => { aimRay(RR, o, ch[0] + u * ext, ch[1] + v * ext, p.epZ); return traceGhost(L, RR, nIdx, pr.a, pr.b) ? [RR[0], RR[1]] : null; });
+        const l0 = land(obj), lx = land(objectPoint(L, src.tanX + dT, src.tanY, Infinity, p.epZ)), ly = land(objectPoint(L, src.tanX, src.tanY + dT, Infinity, p.epZ));
+        const J = [0, 0, 0, 0]; let nx = 0, ny = 0;
+        for (let k = 0; k < P5.length; k++) {
+          if (l0[k] && lx[k]) { J[0] += (lx[k][0] - l0[k][0]) / dT; J[2] += (lx[k][1] - l0[k][1]) / dT; nx++; }
+          if (l0[k] && ly[k]) { J[1] += (ly[k][0] - l0[k][0]) / dT; J[3] += (ly[k][1] - l0[k][1]) / dT; ny++; }
+        }
+        if (nx) { J[0] /= nx; J[2] /= nx; } if (ny) { J[1] /= ny; J[3] /= ny; }
+        bwx = (Math.abs(J[0]) * src.ext[0] + Math.abs(J[1]) * src.ext[1]) / q;
+        bwy = (Math.abs(J[2]) * src.ext[0] + Math.abs(J[3]) * src.ext[1]) / q;
+      }
+      const spread = bwx > 1.5 || bwy > 1.5;
+      // pixel coordinates of the traced grid (traced positions are inverted; the displayed image is rotated 180°)
+      let bx0 = Infinity, bx1 = -Infinity, by0 = Infinity, by1 = -Infinity;
+      for (let k = 0; k < n1 * n1; k++) {
+        if (!ok[k]) continue;
+        const X = (-pts[2 * k] - x0) / q - i0, Y = (y0 + pts[2 * k + 1]) / q - j0;
+        bx0 = Math.min(bx0, X); bx1 = Math.max(bx1, X); by0 = Math.min(by0, Y); by1 = Math.max(by1, Y);
+      }
+      let tgt = imgs, ox = 0, oy = 0, tw = fw, th = fh;
+      if (spread) {
+        ox = Math.floor(bx0 - bwx / 2 - 2); oy = Math.floor(by0 - bwy / 2 - 2);
+        tw = Math.ceil(bx1 + bwx / 2 + 3) - ox; th = Math.ceil(by1 + bwy / 2 + 3) - oy;
+        if (tw * th > 8e6) { tw = fw; th = fh; ox = 0; oy = 0; }
+        tgt = Array.from({ length: C }, () => new Float32Array(tw * th));
+      }
       // each cell carries (cell area / EP area) of the source flux
       const cellFrac = ((2 * ext) / g) ** 2 / (Math.PI * p.epR * p.epR);
       let energy = 0;
       for (let j = 0; j < g; j++) for (let i = 0; i < g; i++) {
         const a = j * n1 + i, b = a + 1, c2 = a + n1, d = c2 + 1;
         if (!(ok[a] && ok[b] && ok[c2] && ok[d])) continue;
-        // traced positions are inverted; the displayed image is rotated 180°
-        const X = [pts[2 * a], pts[2 * b], pts[2 * d], pts[2 * c2]].map((v) => (-v - x0) / q - i0);
-        const Y = [pts[2 * a + 1], pts[2 * b + 1], pts[2 * d + 1], pts[2 * c2 + 1]].map((v) => (y0 + v) / q - j0);
+        const X = [pts[2 * a], pts[2 * b], pts[2 * d], pts[2 * c2]].map((v) => (-v - x0) / q - i0 - ox);
+        const Y = [pts[2 * a + 1], pts[2 * b + 1], pts[2 * d + 1], pts[2 * c2 + 1]].map((v) => (y0 + v) / q - j0 - oy);
         const area = Math.abs((X[0] * Y[1] - X[1] * Y[0]) + (X[1] * Y[2] - X[2] * Y[1]) + (X[2] * Y[3] - X[3] * Y[2]) + (X[3] * Y[0] - X[0] * Y[3])) / 2;
         const e = cellFrac;
         energy += e;
-        fillQuad(imgs, amp, e / Math.max(area, 0.25), X, Y, fw, fh);
+        fillQuad(tgt, amp, e / Math.max(area, 0.25), X, Y, tw, th);
+      }
+      if (spread) {
+        for (let c = 0; c < C; c++) {
+          boxBlur(tgt[c], tw, th, Math.max(1, Math.round(bwx)), Math.max(1, Math.round(bwy)));
+          const t = tgt[c], im = imgs[c];
+          for (let y = Math.max(0, oy); y < Math.min(fh, oy + th); y++) {
+            const ro = (y - oy) * tw - ox, wo = y * fw;
+            for (let x = Math.max(0, ox); x < Math.min(fw, ox + tw); x++) im[wo + x] += t[ro + x];
+          }
+        }
       }
       list.push({ a: pr.a, b: pr.b, strength: energy * pr.mx });
     }
   }
   list.sort((u, v) => v.strength - u.strength);
   return { imgs, list: list.slice(0, 40) };
+}
+
+/** separable box blur (widths in pixels), energy-conserving inside the buffer */
+function boxBlur(a, w, h, bx, by) {
+  const tmp = new Float32Array(Math.max(w, h));
+  if (bx > 1) for (let y = 0; y < h; y++) {
+    const o = y * w; let s = 0;
+    const r0 = Math.floor((bx - 1) / 2), r1 = bx - 1 - r0;
+    for (let x = -r0; x <= r1 - 1 && x < w; x++) if (x >= 0) s += a[o + x];
+    for (let x = 0; x < w; x++) { const add = x + r1, rem = x - r0 - 1; if (add < w) s += a[o + add]; if (rem >= 0) s -= a[o + rem]; tmp[x] = s / bx; }
+    for (let x = 0; x < w; x++) a[o + x] = tmp[x];
+  }
+  if (by > 1) for (let x = 0; x < w; x++) {
+    let s = 0;
+    const r0 = Math.floor((by - 1) / 2), r1 = by - 1 - r0;
+    for (let y = -r0; y <= r1 - 1 && y < h; y++) if (y >= 0) s += a[y * w + x];
+    for (let y = 0; y < h; y++) { const add = y + r1, rem = y - r0 - 1; if (add < h) s += a[add * w + x]; if (rem >= 0) s -= a[rem * w + x]; tmp[y] = s / by; }
+    for (let y = 0; y < h; y++) a[y * w + x] = tmp[y];
+  }
 }
 
 function fillQuad(imgs, amp, dens, X, Y, fw, fh) {

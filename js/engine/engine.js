@@ -669,7 +669,8 @@ export class Engine {
       for (let m = 0; m < MB; m++) rate += met.Wlum[m] * L[m];
       const flux = (rate * omega) / pxSolid;
       if (flux < 0.5 * thr) return;
-      cand.push({ dir, dist, obj, tanX: tx, tanY: ty, spdBins: L.map((v) => (v * omega) / pxSolid), flux });
+      const ang = Math.sqrt(omega / Math.PI) * 2 / Math.max(0.1, zc); // apparent diameter (tan units)
+      cand.push({ dir, dist, obj, tanX: tx, tanY: ty, spdBins: L.map((v) => (v * omega) / pxSolid), flux, ext: [ang, ang] });
     };
     for (const l of sc.lights) {
       const v = [l.c[0] - pose.pos[0], l.c[1] - pose.pos[1], l.c[2] - pose.pos[2]];
@@ -696,7 +697,7 @@ export class Engine {
     let vis = [];
     if (cand.length) vis = await this.pool.run('lightvis', { cam: pose, list: cand.map((c) => ({ dir: c.dir, dist: c.dist, obj: c.obj })) }, { worker: 0, gen });
     const out = [];
-    cand.forEach((c, i) => { if (vis[i] > 0.01) out.push({ tanX: c.tanX, tanY: c.tanY, spd: Array.from(unbin(c.spdBins.map((v) => v * vis[i]))), w: c.flux * vis[i], kind: 'light' }); });
+    cand.forEach((c, i) => { if (vis[i] > 0.01) out.push({ tanX: c.tanX, tanY: c.tanY, spd: Array.from(unbin(c.spdBins.map((v) => v * vis[i]))), w: c.flux * vis[i], kind: 'light', ext: c.ext }); });
     // bright extended regions (sky, windows, screens) from the metering trace, 8x8 tiles
     const w = met.pw, h = met.ph, T = 8, area = (met.qm / G.q) ** 2;
     const tiles = new Map();
@@ -705,13 +706,14 @@ export class Engine {
       if (met.isLight[o] || met.rate[o] < thr) continue;
       const key = ((j / T) | 0) * 4096 + ((i / T) | 0);
       let t = tiles.get(key);
-      if (!t) { t = { w: 0, x: 0, y: 0, s: new Float64Array(MB) }; tiles.set(key, t); }
+      if (!t) { t = { w: 0, x: 0, y: 0, s: new Float64Array(MB), i0: i, i1: i, j0: j, j1: j }; tiles.set(key, t); }
+      t.i0 = Math.min(t.i0, i); t.i1 = Math.max(t.i1, i); t.j0 = Math.min(t.j0, j); t.j1 = Math.max(t.j1, j);
       const y = met.rate[o];
       t.w += y; t.x += y * (met.x0m + (i + 0.5) * met.qm); t.y += y * (met.y0m - (j + 0.5) * met.qm);
       for (let m = 0; m < MB; m++) t.s[m] += met.spec[o * MB + m] * area;
     }
     const tl = [...tiles.values()].sort((a, b) => b.w - a.w).slice(0, Math.max(0, Q.maxSources - out.length));
-    for (const t of tl) out.push({ tanX: t.x / t.w / cam.k, tanY: t.y / t.w / cam.k, spd: Array.from(unbin(t.s)), w: t.w, kind: 'region' });
+    for (const t of tl) out.push({ tanX: t.x / t.w / cam.k, tanY: t.y / t.w / cam.k, spd: Array.from(unbin(t.s)), w: t.w, kind: 'region', ext: [((t.i1 - t.i0 + 1) * met.qm) / cam.k, ((t.j1 - t.j0 + 1) * met.qm) / cam.k] });
     return out;
   }
 
@@ -742,6 +744,9 @@ export class Engine {
       return { ghosts, ghostList };
     });
   }
+
+  /** abandon the render in progress (queued work is dropped; running tasks finish) */
+  cancel() { this.gen++; this.pool.cancelBefore(this.gen); }
 
   optimizeLens(spec, vars, opts, iterations, onProgress) {
     return this.pool.run('optimize', { spec, vars, opts, iterations }, { onProgress });

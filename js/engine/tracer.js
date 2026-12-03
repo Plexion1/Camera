@@ -672,11 +672,11 @@ function surface(m, vdx, vdy, vdz, emit, wantCov) {
 
 // ------------------------------------------------------------------------------------------ path tracing
 // Records produced for the current sub-sample: depth z (axial, mm; Infinity for sky) + radiance bins + alpha
-const REC_Z = new Float64Array(256), REC_A = new Float64Array(256), REC_L = new Float64Array(256 * M), REC_LIGHT = new Uint8Array(256);
+const REC_Z = new Float64Array(256), REC_A = new Float64Array(256), REC_L = new Float64Array(256 * M), REC_LIGHT = new Uint8Array(256), REC_K = new Uint8Array(256);
 let nRec = 0;
-function pushRec(z, L, isLight) {
+function pushRec(z, L, isLight, kind = 0) {
   if (nRec >= 256) return -1;
-  REC_Z[nRec] = z; REC_A[nRec] = 0; REC_LIGHT[nRec] = isLight ? 1 : 0;
+  REC_Z[nRec] = z; REC_A[nRec] = 0; REC_LIGHT[nRec] = isLight ? 1 : 0; REC_K[nRec] = kind;
   REC_L.set(L, nRec * M);
   return nRec++;
 }
@@ -691,7 +691,7 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
     const L = take();
     skyRadiance(dx, dy, dz, L, kind === 0);
     for (let m = 0; m < M; m++) L[m] *= wt[m];
-    const r = pushRec(Infinity, L, false);
+    const r = pushRec(Infinity, L, false, kind);
     if (cw > 0 && r >= 0) REC_A[r] += cw;
     sp--;
     return;
@@ -708,7 +708,7 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
   const vx = -dx, vy = -dy, vz = -dz;
   // light geometry seen by rough/indirect rays: counted by NEE instead
   const isLightObj = S.lightObj.has(ob.idx);
-  if (kind === 1 && isLightObj) { const L = take(); pushRec(z, L, false); sp--; return; }
+  if (kind === 1 && isLightObj) { const L = take(); pushRec(z, L, false, 1); sp--; return; }
   const emit = take();
   const cov = surface(m, vx, vy, vz, emit, true);
   // partial coverage: what is behind continues straight on
@@ -826,7 +826,7 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
       sp--;
     }
   } else if (m.kind === 'emit') { /* emission only */ }
-  const r0 = pushRec(z, Lsurf, isLightObj);
+  const r0 = pushRec(z, Lsurf, isLightObj, kind);
   sp--; // Lsurf
   if (cw === 0 && cov < 1) sp--; // wS
   sp--; // emit
@@ -1081,6 +1081,10 @@ export function traceBlock(job, rowFactorFn) {
     o.idx[o.n] = idx; o.alpha[o.n] = a; o.vals.set(v, o.n * CB); o.n++;
   };
   const pixA = new Float64Array(nB), pixV = new Float64Array(nB * CB), touched = new Uint8Array(nB);
+  // rough-reflection (stochastic) contributions are kept apart per bin so that isolated outliers ("fireflies")
+  // can be spread over their neighbourhood afterwards (energy-conserving)
+  const pixN = new Float64Array(nB * CB), touchedN = new Uint8Array(nB);
+  const noisy = Array.from({ length: nB }, () => ({ pix: [], vals: [] }));
   const vtmp = new Float64Array(CB), vout = new Float32Array(CB);
   const aux = new Float64Array(12);
   const wt1 = new Float64Array(M).fill(1);
@@ -1091,7 +1095,7 @@ export function traceBlock(job, rowFactorFn) {
     CTX.row = j; curJ = j;
     for (let i = i0; i < i1; i++) {
       curI = i;
-      pixA.fill(0); pixV.fill(0); touched.fill(0);
+      pixA.fill(0); pixV.fill(0); touched.fill(0); pixN.fill(0); touchedN.fill(0);
       const ph = hash32(i * 2654435761 + j * 40503 + (job.seed | 0));
       for (let s = 0; s < SS2; s++) {
         const sx = s % SS, sy = (s / SS) | 0;
@@ -1121,6 +1125,11 @@ export function traceBlock(job, rowFactorFn) {
           let any = REC_A[r] > 0;
           for (let c = 0; c < CB; c++) { const w = W[c]; let v = 0; for (let m = 0; m < M; m++) v += w[m] * REC_L[Lo + m]; vtmp[c] = v; if (v) any = true; }
           if (!any) continue;
+          if (REC_K[r] === 1) {
+            touchedN[b] = 1; for (let c = 0; c < CB; c++) pixN[b * CB + c] += vtmp[c] / SS2;
+            if (REC_A[r] > 0) { touched[b] = 1; pixA[b] += REC_A[r]; }
+            continue;
+          }
           touched[b] = 1;
           pixA[b] += REC_A[r];
           for (let c = 0; c < CB; c++) pixV[b * CB + c] += vtmp[c] / SS2;
@@ -1130,18 +1139,109 @@ export function traceBlock(job, rowFactorFn) {
       let Anear = 0;
       const idx = j * N + i;
       for (let b = nB - 1; b >= 0; b--) {
-        if (!touched[b]) continue;
+        if (!touched[b] && !touchedN[b]) continue;
         const vis = 1 - Anear;
         const sc = vis > 0.02 ? 1 / vis : 0;
-        if (sc) {
+        if (sc && touched[b]) {
           for (let c = 0; c < CB; c++) vout[c] = pixV[b * CB + c] * sc;
           push(b, idx, Math.min(1, pixA[b] * sc), vout);
+        }
+        if (sc && touchedN[b]) {
+          const nz = noisy[b];
+          nz.pix.push((j - j0) * (i1 - i0) + (i - i0));
+          for (let c = 0; c < CB; c++) nz.vals.push(pixN[b * CB + c] * sc);
         }
         Anear = Math.min(1, Anear + pixA[b]);
       }
     }
   }
+  // firefly spreading: a pixel whose rough-reflection signal exceeds 4x the median of its 5x5 neighbourhood keeps
+  // that much; the excess is redistributed over a Gaussian footprint sized to the excess (energy is conserved)
+  const NB = new Float32Array(25);
+  const bw = i1 - i0, bh = j1 - j0;
+  for (let b = 0; b < nB; b++) {
+    const nz = noisy[b];
+    if (!nz.pix.length) continue;
+    const Lb = new Float32Array(bw * bh), V = new Float32Array(bw * bh * CB);
+    for (let e = 0; e < nz.pix.length; e++) {
+      const p = nz.pix[e]; let l = 0;
+      for (let c = 0; c < CB; c++) { const v = nz.vals[e * CB + c]; V[p * CB + c] = v; l += v; }
+      Lb[p] = l;
+    }
+    const O = Float32Array.from(V);
+    // typical level of this component in the block (median of non-zero pixels, sampled)
+    const smp = [];
+    for (let e = 0; e < nz.pix.length; e += Math.max(1, (nz.pix.length / 2048) | 0)) { const v = Lb[nz.pix[e]]; if (v > 0) smp.push(v); }
+    smp.sort((a, b) => a - b);
+    const typ = smp.length ? smp[smp.length >> 1] : 0;
+    for (const p of nz.pix) {
+      const l = Lb[p];
+      if (l <= 0) continue;
+      const x = p % bw, y = (p / bw) | 0;
+      // robust local level: median of the 5x5 neighbourhood (fireflies can be dense, so not the max)
+      let nn = 0;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= bw || yy >= bh) continue;
+        NB[nn++] = Lb[yy * bw + xx];
+      }
+      const med = quickMedian(NB, nn);
+      if (l <= 3 * med + 1e-30) continue;
+      // keep 1.5x the local level; spread the rest so that it adds at most ~40% of the local level (radius 2..32)
+      const keep = 1.5 * med, ref = Math.max(med, 0.5 * typ, 1e-4 * l);
+      const ex = 1 - keep / l;
+      const area = (l - keep) / (0.4 * ref);
+      const rad = Math.max(2, Math.min(32, Math.ceil(Math.sqrt(area / Math.PI) * 1.4)));
+      const sg2 = 2 * (rad / 2) ** 2;
+      let wsum = 0;
+      for (let dy = -rad; dy <= rad; dy++) for (let dx = -rad; dx <= rad; dx++) {
+        const xx = x + dx, yy = y + dy, d2 = dx * dx + dy * dy;
+        if (d2 > rad * rad || xx < 0 || yy < 0 || xx >= bw || yy >= bh) continue;
+        wsum += Math.exp(-d2 / sg2);
+      }
+      for (let c = 0; c < CB; c++) {
+        const mv = V[p * CB + c] * ex;
+        if (!mv) continue;
+        O[p * CB + c] -= mv;
+        const f = mv / wsum;
+        for (let dy = -rad; dy <= rad; dy++) for (let dx = -rad; dx <= rad; dx++) {
+          const xx = x + dx, yy = y + dy, d2 = dx * dx + dy * dy;
+          if (d2 > rad * rad || xx < 0 || yy < 0 || xx >= bw || yy >= bh) continue;
+          O[(yy * bw + xx) * CB + c] += f * Math.exp(-d2 / sg2);
+        }
+      }
+    }
+    // light denoise: normalised 5x5 Gaussian over pixels that carry this component (glossy reflections are smooth;
+    // pixels without it, e.g. matte objects in front, are not bled into)
+    const mask = new Uint8Array(bw * bh);
+    for (let p = 0; p < bw * bh; p++) for (let c = 0; c < CB; c++) if (O[p * CB + c]) { mask[p] = 1; break; }
+    const O2 = new Float32Array(O.length);
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+      const p = y * bw + x;
+      if (!mask[p]) continue;
+      let ws = 0;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= bw || yy >= bh || !mask[yy * bw + xx]) continue;
+        const w = GW5[(dy + 2) * 5 + dx + 2], q = (yy * bw + xx) * CB;
+        ws += w;
+        for (let c = 0; c < CB; c++) O2[p * CB + c] += w * O[q + c];
+      }
+      for (let c = 0; c < CB; c++) O2[p * CB + c] /= ws;
+    }
+    for (let p = 0; p < bw * bh; p++) {
+      let any = false;
+      for (let c = 0; c < CB; c++) { vout[c] = O2[p * CB + c]; if (vout[c]) any = true; }
+      if (any) push(b, (j0 + ((p / bw) | 0)) * N + i0 + (p % bw), 0, vout);
+    }
+  }
   return outB.map((o) => ({ n: o.n, idx: o.idx.slice(0, o.n), alpha: o.alpha.slice(0, o.n), vals: o.vals.slice(0, o.n * CB) }));
+}
+
+const GW5 = Float32Array.from({ length: 25 }, (_, i) => Math.exp(-(((i % 5) - 2) ** 2 + (((i / 5) | 0) - 2) ** 2) / (2 * 1.1 * 1.1)));
+function quickMedian(a, n) {
+  const b = Array.from(a.subarray(0, n)).sort((x, y) => x - y);
+  return n ? b[n >> 1] : 0;
 }
 
 /** Indirect-light gather points for global gather indices [gi0,gi1) x [gj0,gj1) (pixel centre = g·G + G/2). */
