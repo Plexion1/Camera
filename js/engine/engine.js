@@ -10,7 +10,7 @@ import { panelSpectra, layoutFill } from './display.js';
 
 const QUALITY = {
   draft: { N: 512, lambdaStep: 4, spotGrid: 22, ghostGrid: 10, maxSources: 6, SS: 2, gatherStep: 12, gatherRays: 64, bounces: 2, maxBins: 8, maxDepth: 4, nShadow: 4, nRect: 1, bands: 2, nRough: 2 },
-  standard: { N: 1024, lambdaStep: 2, spotGrid: 36, ghostGrid: 14, maxSources: 10, SS: 2, gatherStep: 8, gatherRays: 96, bounces: 3, maxBins: 14, maxDepth: 6, nShadow: 8, nRect: 2, bands: 3, nRough: 4 },
+  standard: { N: 1024, lambdaStep: 2, spotGrid: 36, ghostGrid: 14, maxSources: 10, SS: 2, gatherStep: 8, gatherRays: 128, gatherSmooth: 3, bounces: 3, maxBins: 14, maxDepth: 6, nShadow: 8, nRect: 2, bands: 3, nRough: 4 },
   high: { N: 2048, lambdaStep: 1, spotGrid: 52, ghostGrid: 18, maxSources: 16, SS: 3, gatherStep: 6, gatherRays: 160, bounces: 3, maxBins: 24, maxDepth: 8, nShadow: 12, nRect: 4, bands: 3, nRough: 6 },
 };
 
@@ -243,7 +243,10 @@ export class Engine {
     // --- exposure
     const ex = cfg.exposure;
     const FW = body.fullWell;
-    const Ym = Math.exp(0.7 * Math.log(Math.max(met.mean, 1e-30)) + 0.3 * Math.log(Math.max(met.logMean, 1e-30)));
+    // multi-frame HDR meters for the mid-tones (short frames protect the highlights)
+    const hdrM = cfg.isp.hdr && cfg.isp.hdr.mode && cfg.isp.hdr.mode !== 'off' && cfg.isp.hdr.mode !== 'night';
+    const wMean = hdrM ? 0.25 : 0.7;
+    const Ym = Math.exp(wMean * Math.log(Math.max(met.mean, 1e-30)) + (1 - wMean) * Math.log(Math.max(met.logMean, 1e-30)));
     const target = 0.14;
     let t, iso;
     const eq35 = cam.info.eq35;
@@ -581,7 +584,7 @@ export class Engine {
       await Promise.all(gt);
       if (gen !== this.gen) throw new Error('cancelled');
     }
-    const gEs = smoothGather(gP, gE, gOK, gw, gh, 2);
+    const gEs = smoothGather(gP, gE, gOK, gw, gh, Q.gatherSmooth || 2);
     const nChunks = this.pool.size * 3, chunk = Math.ceil((tj1 - tj0) / nChunks);
     const tjob = {
       gather: { gi0, gj0, gw, gh, gP, gE: gEs, gOK },

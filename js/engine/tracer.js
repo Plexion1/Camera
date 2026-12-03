@@ -480,7 +480,7 @@ function shadowT(ox, oy, oz, dx, dy, dz, tmax, skipObj, Tout) {
 }
 
 // shading context (per sub-sample), set by the caller
-const CTX = { rowFactor: null, row: 0, nShadow: 8, nRect: 2, jit: [0.5, 0.5], seed: 0, gather: null, quality: 1 };
+const CTX = { rowFactor: null, row: 0, nShadow: 8, nRect: 2, jit: [0.5, 0.5], seed: 0, gather: null, quality: 1, thru: 0 };
 const LCAND = []; // light ranking scratch
 
 /** Direct illumination (diffuse, ρ/π·E) and GGX coat highlights at the current hit, added to out (radiance bins). */
@@ -820,7 +820,8 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
         for (let q = 0; q < M; q++) rw[q] = wS[q] * (1 - R);
         // absorption: estimate path inside by tracing to the exit (applied when leaving)
         if (!entering && m.absorb) for (let q = 0; q < M; q++) rw[q] *= Math.pow(m.absorb[q], t);
-        if (maxOf(rw) > CTX.minW) traceRay(px - gnx * EPS, py - gny * EPS, pz - gnz * EPS, tx, ty, tz, propagateAux(aux, px, py, pz, gnx, gny, gnz, 'refr', eta), rw, L2, 0, depth + 1, kind);
+        // CTX.thru counts pure transmissions on the current camera path (screen-space indirect stays valid behind thin glass)
+        if (maxOf(rw) > CTX.minW) { CTX.thru++; traceRay(px - gnx * EPS, py - gny * EPS, pz - gnz * EPS, tx, ty, tz, propagateAux(aux, px, py, pz, gnx, gny, gnz, 'refr', eta), rw, L2, 0, depth + 1, kind); CTX.thru--; }
       }
       sp--;
     }
@@ -1007,8 +1008,9 @@ export function traceBlock(job, rowFactorFn) {
   const Etmp = new Float64Array(M);
   CTX.gather = (px, py, pz, nx, ny, nz, refl, out, depth, kind) => {
     if (!job.gatherRays) return;
-    if (depth === 0 && kind === 0) {
-      // interpolate from the 4 surrounding screen-space gather points (edge-aware)
+    if (depth === CTX.thru && kind === 0) {
+      // interpolate from the 4 surrounding screen-space gather points (edge-aware; points on another surface,
+      // e.g. behind curved glass, fail the normal / plane tests and fall back to the world cache)
       const fx = (curI - G / 2) / G - gi0, fy = (curJ - G / 2) / G - gj0;
       const a = Math.floor(fx), b = Math.floor(fy), tx = fx - a, ty = fy - b;
       Etmp.fill(0);
@@ -1030,6 +1032,25 @@ export function traceBlock(job, rowFactorFn) {
         for (let m = 0; m < M; m++) Etmp[m] += w * gE[g * M + m];
       }
       if (wsum > 0.02) { for (let m = 0; m < M; m++) out[m] += (refl[m] * Etmp[m]) / wsum; return; }
+      // near silhouettes the 4 neighbours may all lie on another surface: widen the search (5x5 cells)
+      // before falling back to the coarse world cache (avoids gather-cell staircases along edges)
+      wsum = 0; Etmp.fill(0);
+      for (let v = -2; v <= 3; v++) for (let u = -2; u <= 3; u++) {
+        const gi = a + u, gj = b + v;
+        if (gi < 0 || gj < 0 || gi >= gw || gj >= gh) continue;
+        const g = gj * gw + gi;
+        if (!gOK[g]) continue;
+        const o = g * 7;
+        const nd = nx * gP[o + 3] + ny * gP[o + 4] + nz * gP[o + 5];
+        if (nd < 0.7) continue;
+        const pd = Math.abs((gP[o] - px) * nx + (gP[o + 1] - py) * ny + (gP[o + 2] - pz) * nz);
+        if (pd > 0.03 * zp + 2) continue;
+        const dd = (u - tx) ** 2 + (v - ty) ** 2;
+        const w = Math.exp(-dd / 2.5) * Math.pow(nd, 8);
+        wsum += w;
+        for (let m = 0; m < M; m++) Etmp[m] += w * gE[g * M + m];
+      }
+      if (wsum > 1e-3) { for (let m = 0; m < M; m++) out[m] += (refl[m] * Etmp[m]) / wsum; return; }
     }
     if (kind === 1) { for (let m = 0; m < M; m++) out[m] += refl[m] * avgE[m]; return; }
     // fallback / secondary: world cache keyed by a distance-scaled cell
@@ -1139,13 +1160,20 @@ export function gatherGrid(job) {
     let dx = B.f[0] + tx * B.r[0] + ty * B.u[0], dy = B.f[1] + tx * B.r[1] + ty * B.u[1], dz = B.f[2] + tx * B.r[2] + ty * B.u[2];
     const l = Math.hypot(dx, dy, dz); dx /= l; dy /= l; dz /= l;
     sp = 0;
-    if (!intersect(B.o[0], B.o[1], B.o[2], dx, dy, dz)) continue;
+    // first opaque hit along the ray: thin glass (windows, cover glass) is looked through
+    let ox = B.o[0], oy = B.o[1], oz = B.o[2], hit = false;
+    for (let pass = 0; pass < 6; pass++) {
+      hit = intersect(ox, oy, oz, dx, dy, dz);
+      if (!hit || H.ob.m.kind !== 'glass') break;
+      ox = H.px + dx * EPS; oy = H.py + dy * EPS; oz = H.pz + dz * EPS;
+    }
+    if (!hit) continue;
     let nx = H.nx, ny = H.ny, nz = H.nz;
     if (nx * dx + ny * dy + nz * dz > 0) { nx = -nx; ny = -ny; nz = -nz; }
     const m = H.ob.m;
     if (m.kind === 'metal' || m.kind === 'glass' || m.kind === 'emit') continue;
     const g = gj * gw + gi;
-    gP.set([H.px, H.py, H.pz, nx, ny, nz, H.t * (dx * B.f[0] + dy * B.f[1] + dz * B.f[2])], g * 7);
+    gP.set([H.px, H.py, H.pz, nx, ny, nz, (H.px - B.o[0]) * B.f[0] + (H.py - B.o[1]) * B.f[1] + (H.pz - B.o[2]) * B.f[2]], g * 7);
     gatherAt(H.px, H.py, H.pz, nx, ny, nz, job.gatherRays, job.bounces || 3, hash32(((gi0 + gi) * 73856093) ^ ((gj0 + gj) * 19349663) ^ (job.seed | 0)), Eg);
     gE.set(Eg, g * M);
     gOK[g] = 1;

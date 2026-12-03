@@ -4,7 +4,7 @@
 //      full-well clipping & blooming, ISO gain, ADC)  ->  ISP (demosaic, white balance, colour matrix,
 //      lens corrections, noise reduction, sharpening, tone curve)  ->  8-bit sRGB.
 import { mulberry32, gaussRand, poisson } from './rng.js';
-import { srgbEncode } from './spectra.js';
+import { srgbEncode, srgbDecode } from './spectra.js';
 
 // ------------------------------------------------------------------------------------------ helpers
 function bilinear(img, w, h, fx, fy) {
@@ -105,6 +105,8 @@ function olpf(img, w, h, d) {
 }
 
 // ------------------------------------------------------------------------------------------ sensor
+/** saturation level of the readout, as a fraction of the ISO white level (full well may bind first at low gain) */
+function satLevel(S) { return 0.985 * Math.min(1, S.gain); }
 function adcParams(S) {
   const clipE = S.fullWell / S.gain; // electrons at white level for this ISO
   const maxDN = 2 ** S.adcBits - 1;
@@ -314,6 +316,13 @@ const TONES = {
   log: (x) => Math.min(1, Math.max(0, (Math.log2(Math.max(x, 1e-6) / 0.18) + 7) / 13.5)),
   raw: (x) => Math.min(1, Math.max(0, x)),
 };
+/** Linear-output LUT of a display tone curve (for hue-preserving tone mapping) */
+function toneLinLUT(name) {
+  const f = TONES[name] || TONES.standard;
+  const n = 4096, lut = new Float32Array(n + 1);
+  for (let i = 0; i <= n; i++) lut[i] = srgbDecode(f((i / n) * 16));
+  return (x) => { if (x <= 0) return 0; const t = (x / 16) * n; if (t >= n) return lut[n]; const a = t | 0; return lut[a] + (lut[a + 1] - lut[a]) * (t - a); };
+}
 function toneLUT(name) {
   const f = TONES[name] || TONES.standard;
   const n = 4096, lut = new Float32Array(n + 1);
@@ -322,7 +331,7 @@ function toneLUT(name) {
 }
 
 /** Apply WB + CCM -> linear sRGB planes */
-function colorize(chans, isp, n) {
+function colorize(chans, isp, n, clip = 1) {
   const C = chans.length;
   const R = new Float32Array(n), G = new Float32Array(n), B = new Float32Array(n);
   const M = isp.ccm, wb = isp.wb;
@@ -330,7 +339,7 @@ function colorize(chans, isp, n) {
   for (let k = 0; k < n; k++) {
     let r = 0, g = 0, b = 0;
     for (let c = 0; c < C; c++) {
-      const v = Math.min(1, chans[c][k] * wb[c]);
+      const v = Math.min(clip, chans[c][k] * wb[c]);
       r += M[0][c] * v; g += M[1][c] * v; b += M[2][c] * v;
     }
     R[k] = r * gain; G[k] = g * gain; B[k] = b * gain;
@@ -392,13 +401,33 @@ function boxBlur3(src, w, h) {
 /** Final rendering of linear RGB planes to RGBA8 with NR + sharpening in a luma/chroma space */
 function finish(rgb, w, h, isp) {
   const n = w * h;
-  const tone = toneLUT(isp.tone || 'standard');
+  const tname = isp.tone || 'standard';
   const [R, G, B] = rgb;
   let Y = new Float32Array(n), Cb = new Float32Array(n), Cr = new Float32Array(n);
-  for (let k = 0; k < n; k++) {
-    const r = tone(R[k]), g = tone(G[k]), b = tone(B[k]);
-    const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    Y[k] = y; Cb[k] = b - y; Cr[k] = r - y;
+  if (isp.toneMode === 'rgb' || tname === 'log' || tname === 'raw' || tname === 'linear') {
+    // classic per-channel curve (hue shifts toward the primaries / secondaries in highlights)
+    const tone = toneLUT(tname);
+    for (let k = 0; k < n; k++) {
+      const r = tone(R[k]), g = tone(G[k]), b = tone(B[k]);
+      const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      Y[k] = y; Cb[k] = b - y; Cr[k] = r - y;
+    }
+  } else {
+    // hue-preserving: the curve acts on luminance; colours that leave the display gamut are desaturated
+    // toward white at constant luminance (bright saturated lights burn to white like they do on film/phones)
+    const tl = toneLinLUT(tname);
+    for (let k = 0; k < n; k++) {
+      let r = Math.max(0, R[k]), g = Math.max(0, G[k]), b = Math.max(0, B[k]);
+      const yl = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      if (yl <= 1e-9) { Y[k] = 0; Cb[k] = 0; Cr[k] = 0; continue; }
+      const yt = Math.min(1, tl(yl)), sc = yt / yl;
+      r *= sc; g *= sc; b *= sc;
+      const mx = Math.max(r, g, b);
+      if (mx > 1) { const a = (1 - yt) / Math.max(1e-9, mx - yt); r = yt + (r - yt) * a; g = yt + (g - yt) * a; b = yt + (b - yt) * a; }
+      r = srgbEncode(Math.max(0, r)); g = srgbEncode(Math.max(0, g)); b = srgbEncode(Math.max(0, b));
+      const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      Y[k] = y; Cb[k] = b - y; Cr[k] = r - y;
+    }
   }
   const nr = isp.nr || 0;
   if (nr > 0) {
@@ -451,6 +480,149 @@ function histogram(chans, n, bins = 128) {
   });
 }
 
+
+// ------------------------------------------------------------------------------------------ HDR
+/**
+ * Exposure plan for multi-frame capture, as ratios to the EV0 frame.
+ *  bracket: DSLR-style AEB, symmetric around EV0 (…, -s, 0, +s, …)
+ *  smart:   phone "Smart HDR": EV0 plus progressively shorter frames to hold highlights (0, -s, -2s, …)
+ *  night:   burst of equal frames (noise averaging; HDR+/night-mode style)
+ */
+export function hdrPlan(h) {
+  if (!h || !h.mode || h.mode === 'off') return [1];
+  const N = Math.max(1, Math.min(9, Math.round(h.frames || 3)));
+  const s = h.stops ?? 2;
+  if (h.mode === 'night') return Array(N).fill(1);
+  if (h.mode === 'smart') return Array.from({ length: N }, (_, i) => 2 ** (-s * i));
+  return Array.from({ length: N }, (_, i) => 2 ** (s * (i - (N - 1) / 2)));
+}
+
+/**
+ * Inverse-variance merge of independently-noised frames in the raw domain (per photosite / per channel).
+ * vals[i]: frame i normalised to the white level; r[i]: exposure ratio; L: interleave (stacked sensors);
+ * a sample is rejected when anything in its 3x3 neighbourhood hit the saturation level (avoids colour fringes
+ * where one CFA colour clipped and its neighbours did not).
+ */
+function mergeFrames(vals, r, w, h, L, sat, clipE, rn) {
+  const F = vals.length, n = w * h;
+  const out = new Float32Array(n * L);
+  const ok = vals.map((v) => {
+    const m = new Uint8Array(n);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let hit = 0;
+      for (let dy = -1; dy <= 1 && !hit; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        const kk = (yy * w + xx) * L;
+        for (let l = 0; l < L; l++) if (v[kk + l] >= sat) { hit = 1; break; }
+        if (hit) break;
+      }
+      m[y * w + x] = hit ? 0 : 1;
+    }
+    return m;
+  });
+  // frames ordered by exposure (longest first) for the reference estimate
+  const order = r.map((v, i) => i).sort((a, b) => r[b] - r[a]);
+  let clipped = 0;
+  for (let k = 0; k < n; k++) {
+    let ref = -1;
+    for (const i of order) if (ok[i][k]) { ref = i; break; }
+    for (let l = 0; l < L; l++) {
+      const idx = k * L + l;
+      if (ref < 0) { // clipped in every frame: the shortest frame's (clipped) value
+        const i = order[F - 1]; out[idx] = vals[i][idx] / r[i]; clipped++; continue;
+      }
+      const xh = Math.max(0, vals[ref][idx] / r[ref]); // EV0-normalised estimate
+      let sw = 0, sv = 0;
+      for (let i = 0; i < F; i++) {
+        if (!ok[i][k]) continue;
+        const e = clipE * r[i];
+        const wgt = (e * e) / (xh * e + rn * rn + 1); // inverse variance of vals/r (shot + read noise)
+        sw += wgt; sv += wgt * (vals[i][idx] / r[i]);
+      }
+      out[idx] = sv / sw;
+    }
+  }
+  return { merged: out, clipFrac: clipped / (n * L) };
+}
+
+/** O(n) box mean with radius rad (integral image), edges clamped */
+function boxMean(src, w, h, rad) {
+  const S = new Float64Array((w + 1) * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let row = 0;
+    for (let x = 0; x < w; x++) { row += src[y * w + x]; S[(y + 1) * (w + 1) + x + 1] = S[y * (w + 1) + x + 1] + row; }
+  }
+  const o = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - rad), y1 = Math.min(h, y + rad + 1);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - rad), x1 = Math.min(w, x + rad + 1);
+      o[y * w + x] = (S[y1 * (w + 1) + x1] - S[y0 * (w + 1) + x1] - S[y1 * (w + 1) + x0] + S[y0 * (w + 1) + x0]) / ((x1 - x0) * (y1 - y0));
+    }
+  }
+  return o;
+}
+
+/** Guided filter (He et al. 2010), self-guided: edge-preserving smoothing */
+function guidedSelf(I, w, h, rad, eps) {
+  const n = w * h;
+  const mI = boxMean(I, w, h, rad);
+  const I2 = new Float32Array(n);
+  for (let k = 0; k < n; k++) I2[k] = I[k] * I[k];
+  const mII = boxMean(I2, w, h, rad);
+  const a = new Float32Array(n), b = new Float32Array(n);
+  for (let k = 0; k < n; k++) { const v = Math.max(0, mII[k] - mI[k] * mI[k]); a[k] = v / (v + eps); b[k] = mI[k] - a[k] * mI[k]; }
+  const ma = boxMean(a, w, h, rad), mb = boxMean(b, w, h, rad);
+  const q = new Float32Array(n);
+  for (let k = 0; k < n; k++) q[k] = ma[k] * I[k] + mb[k];
+  return q;
+}
+
+/**
+ * Local tone mapping on linear RGB (in place): the log-luminance is split into an edge-aware base layer and
+ * detail; the base is compressed toward the scene key so that a wide scene range fits the display, detail is
+ * kept (or boosted). strength 0..1, detail 0..1.
+ */
+export function localTone(rgb, w, h, opts) {
+  const strength = opts.strength ?? 0.6, boost = opts.detail ?? 0.2;
+  if (strength <= 0) return null;
+  const n = w * h, [R, G, B] = rgb;
+  const Lg = new Float32Array(n);
+  for (let k = 0; k < n; k++) Lg[k] = Math.log2(Math.max(1e-5, 0.2126 * R[k] + 0.7152 * G[k] + 0.0722 * B[k]));
+  // work at reduced resolution for the base layer (it is smooth by construction)
+  const f = Math.max(1, Math.floor(Math.max(w, h) / 384));
+  const sw = Math.ceil(w / f), sh = Math.ceil(h / f);
+  const small = new Float32Array(sw * sh);
+  for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
+    let a = 0, c = 0;
+    for (let dy = 0; dy < f; dy++) for (let dx = 0; dx < f; dx++) { const xx = x * f + dx, yy = y * f + dy; if (xx < w && yy < h) { a += Lg[yy * w + xx]; c++; } }
+    small[y * sw + x] = a / c;
+  }
+  const rad = Math.max(2, Math.round(0.04 * Math.hypot(sw, sh)));
+  const base = guidedSelf(small, sw, sh, rad, 0.35);
+  const sorted = Float32Array.from(base).sort();
+  const pLo = sorted[Math.floor(sorted.length * 0.01)], pHi = sorted[Math.floor(sorted.length * 0.995)];
+  const key = sorted[Math.floor(sorted.length * 0.5)];
+  // two-sided compression around the scene key (auto-exposure already placed it): highlights are pulled
+  // down until the brightest regions sit just under display white, shadows are lifted to within loSpan stops
+  const hiT = Math.log2(opts.white ?? 1.3), loSpan = opts.shadowSpan ?? 4.5;
+  const cHi = pHi > hiT && pHi > key + 0.5 ? 1 - strength * (1 - Math.max(0.15, (hiT - key) / (pHi - key))) : 1;
+  const cLo = key - pLo > loSpan ? 1 - strength * (1 - loSpan / (key - pLo)) : 1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    // bilinear upsample of the base layer
+    const fx = Math.min(sw - 1.001, Math.max(0, (x + 0.5) / f - 0.5)), fy = Math.min(sh - 1.001, Math.max(0, (y + 0.5) / f - 0.5));
+    const x0 = fx | 0, y0 = fy | 0, tx = fx - x0, ty = fy - y0;
+    const bse = (base[y0 * sw + x0] * (1 - tx) + base[y0 * sw + x0 + 1] * tx) * (1 - ty) + (base[(y0 + 1) * sw + x0] * (1 - tx) + base[(y0 + 1) * sw + x0 + 1] * tx) * ty;
+    const k = y * w + x;
+    const det = Lg[k] - bse;
+    const nb = key + (bse - key) * (bse > key ? cHi : cLo);
+    const s = 2 ** (nb + det * (1 + boost * strength) - Lg[k]);
+    R[k] *= s; G[k] *= s; B[k] *= s;
+  }
+  return { range: pHi - pLo, key, cHi, cLo };
+}
+
 /**
  * Main entry. P = { geo, chans, warp, ghosts, veil, veilRow, sensor, exposure:{t}, isp, colors, seed, noise, correction }
  * Returns { final, optical, raw: RGBA8, w, h, stats }
@@ -462,14 +634,27 @@ export function runPost(P) {
   const S = P.sensor;
   const isp = P.isp;
   const res = {};
+  const plan = hdrPlan(isp.hdr);
+  const hdrInfo = { plan, times: plan.map((r) => r * P.exposure.t) };
+  const ltmOpts = isp.ltm || { strength: plan.length > 1 && isp.hdr.mode !== 'night' ? 0.9 : 0 };
   if (g.mode === 'native') {
-    const sim = simulateNative({ ...P, noise: P.noise !== false }, rates);
+    const frames = plan.map((ri, i) => simulateNative({ ...P, noise: P.noise !== false, exposure: { t: P.exposure.t * ri }, seed: (P.seed || 1) + 7919 * i }, rates));
+    let sim = frames[0];
     const { pw, ph } = sim;
     const n = pw * ph;
+    let clip = 1;
+    if (frames.length > 1) {
+      const L = S.stacked ? C : 1;
+      const m = mergeFrames(frames.map((f) => f.raw), plan, pw, ph, L, satLevel(S), sim.clipE, S.readNoise);
+      sim = { ...sim, raw: m.merged, clipFrac: m.clipFrac };
+      clip = satLevel(S) / Math.min(...plan);
+      hdrInfo.frameClip = frames.map((f) => f.clipFrac);
+    }
     const dem = demosaic(sim, S, isp.demosaic || 'mhc', C);
-    let rgb = colorize(dem, isp, n);
+    let rgb = colorize(dem, isp, n, clip);
     saturate(rgb, n, isp.saturation ?? 1);
     rgb = lensCorrect(rgb, pw, ph, P, isp.corrections || {});
+    hdrInfo.ltm = localTone(rgb, pw, ph, ltmOpts);
     res.final = finish(rgb, pw, ph, isp);
     res.raw = rawVis(sim, S, P.colors, C);
     // optical (noise-free, continuous colour) at fine resolution
@@ -479,13 +664,26 @@ export function runPost(P) {
     saturate(orgb, g.ow * g.oh, isp.saturation ?? 1);
     res.optical = finish(orgb, g.ow, g.oh, { ...isp, nr: 0, sharpen: 0 });
     res.w = pw; res.h = ph; res.ow = g.ow; res.oh = g.oh;
-    res.stats = { clipFrac: sim.clipFrac, hist: histogram(dem, n) };
+    res.stats = { clipFrac: sim.clipFrac, hist: histogram(dem, n), hdr: hdrInfo };
   } else {
     const n = g.ow * g.oh;
-    const sim = simulateBinned({ ...P, noise: P.noise !== false }, rates);
-    let rgb = colorize(sim.chans, isp, n);
+    const frames = plan.map((ri, i) => simulateBinned({ ...P, noise: P.noise !== false, exposure: { t: P.exposure.t * ri }, seed: (P.seed || 1) + 7919 * i }, rates));
+    let sim = frames[0];
+    let clip = 1;
+    if (frames.length > 1) {
+      // interleave channels so the merge sees all colours of a pixel together
+      const inter = frames.map((f) => { const o = new Float32Array(n * C); for (let c = 0; c < C; c++) { const a = f.chans[c]; for (let k = 0; k < n; k++) o[k * C + c] = a[k]; } return o; });
+      const nAvg = Math.max(1, g.B * g.B * Math.min(...(S.frac || [1])));
+      const m = mergeFrames(inter, plan, g.ow, g.oh, C, satLevel(S), sim.clipE * nAvg, S.readNoise * Math.sqrt(nAvg));
+      const chans = Array.from({ length: C }, (_, c) => { const o = new Float32Array(n); for (let k = 0; k < n; k++) o[k] = m.merged[k * C + c]; return o; });
+      sim = { ...sim, chans, clipFrac: m.clipFrac };
+      clip = satLevel(S) / Math.min(...plan);
+      hdrInfo.frameClip = frames.map((f) => f.clipFrac);
+    }
+    let rgb = colorize(sim.chans, isp, n, clip);
     saturate(rgb, n, isp.saturation ?? 1);
     rgb = lensCorrect(rgb, g.ow, g.oh, P, isp.corrections || {});
+    hdrInfo.ltm = localTone(rgb, g.ow, g.oh, ltmOpts);
     res.final = finish(rgb, g.ow, g.oh, isp);
     const t = P.exposure.t;
     const opt = rates.map((r) => { const o = new Float32Array(n); for (let k = 0; k < n; k++) o[k] = Math.min(1, (r[k] * t) / sim.clipE); return o; });
@@ -502,7 +700,7 @@ export function runPost(P) {
     }
     res.raw = raw;
     res.w = g.ow; res.h = g.oh; res.ow = g.ow; res.oh = g.oh;
-    res.stats = { clipFrac: sim.clipFrac, hist: histogram(sim.chans, n) };
+    res.stats = { clipFrac: sim.clipFrac, hist: histogram(sim.chans, n), hdr: hdrInfo };
   }
   return res;
 }

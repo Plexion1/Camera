@@ -40,6 +40,6 @@ window.runTest = async (opts = {}) => {
   show('optical', { data: r.post.optical, w: r.post.ow, h: r.post.oh });
   show('raw', { data: r.post.raw, w: r.post.w, h: r.post.h });
   show('scene', { data: r.scenePreview.data, w: r.scenePreview.w, h: r.scenePreview.h });
-  return { awb: r.calibration.awb, focus: camera.lens.focusDist, ex: r.exposure, bins: r.bins && { n: r.bins.n, depths: r.bins.depths.map((d) => Math.round(d)), margin: r.bins.margin }, ms: r.ms, t: r.exposure.t, iso: r.exposure.iso, w: r.post.w, h: r.post.h, sources: r.sources.map(s=>[s.tanX.toFixed(3),s.tanY.toFixed(3),s.w.toExponential(2)]), ghosts: r.ghostList.slice(0,6), stats: r.stats };
+  return { awb: r.calibration.awb, focus: camera.lens.focusDist, ex: r.exposure, bins: r.bins && { n: r.bins.n, depths: r.bins.depths.map((d) => Math.round(d)), margin: r.bins.margin }, ms: r.ms, t: r.exposure.t, iso: r.exposure.iso, w: r.post.w, h: r.post.h, sources: r.sources.map(s=>[s.tanX.toFixed(3),s.tanY.toFixed(3),s.w.toExponential(2)]), ghosts: r.ghostList.slice(0,6), stats: r.stats, hdr: r.post.stats.hdr, clipFrac: r.post.stats.clipFrac };
 };
 </script></body></html>
