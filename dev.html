@@ -8,6 +8,7 @@ import { Engine } from './js/engine/engine.js';
 import { BODIES } from './js/engine/sensor.js';
 import { specForFocal } from './js/engine/lenses.js';
 import { buildScene } from './js/scenes/index.js';
+import { buildScene3D } from './js/scenes3d/index.js';
 const log = (s) => { document.getElementById('log').innerHTML += s + '<br>'; console.log(s); };
 const show = (id, img) => { const c = document.getElementById(id); c.width = img.w; c.height = img.h; c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(img.data), img.w, img.h), 0, 0); };
 window.runTest = async (opts = {}) => {
@@ -16,17 +17,29 @@ window.runTest = async (opts = {}) => {
   const camera = { body, lens: { spec: specForFocal(opts.design || 'dg50', opts.efl || 50), fNumber: opts.N || 2.8, focusDist: 2000 },
     iris: { shape: 'blades', blades: 7, roundness: 0.2 }, protector: { type: 'none' }, udc: { panel: null } };
   const k = opts.efl || 50;
-  const scene = buildScene(opts.scene || 'chart', opts.params || {}, { hTan: body.w / 2 / k, vTan: body.h / 2 / k });
-  camera.lens.focusDist = scene.focusDist;
+  let scene, pose = null;
+  if (opts.scene3d) {
+    scene = window._s3 && window._s3key === JSON.stringify([opts.scene3d, opts.params]) ? window._s3 : buildScene3D(opts.scene3d, opts.params || {});
+    window._s3 = scene; window._s3key = JSON.stringify([opts.scene3d, opts.params]);
+    const v = scene.views[opts.view || 0];
+    pose = opts.pose || { pos: v.pos, yaw: v.yaw, pitch: v.pitch, roll: v.roll };
+    camera.lens.focusDist = 1e9;
+    const d = opts.focus || v.focus || await eng.probe({ camera, scene, pose }, 0.5, 0.5);
+    camera.lens.focusDist = Math.min(1e7, d);
+    log('focus ' + camera.lens.focusDist.toFixed(0));
+  } else {
+    scene = buildScene(opts.scene || 'chart', opts.params || {}, { hTan: body.w / 2 / k, vTan: body.h / 2 / k });
+    camera.lens.focusDist = scene.focusDist;
+  }
   if (opts.udc) camera.udc = opts.udc;
   if (opts.protector) camera.protector = opts.protector;
   if (opts.iris) camera.iris = opts.iris;
-  const r = await eng.render({ camera, scene, exposure: { mode: 'auto', ev: 0 }, isp: { demosaic: 'mhc', tone: 'standard', sharpen: 0.3, nr: 0.2, saturation: 1, wb: 'scene' }, view: { mode: opts.mode || 'fit', roi: opts.roi }, quality: opts.quality || 'draft' }, (t, f) => log(`${(f * 100).toFixed(0)}% ${t}`));
+  const r = await eng.render({ camera, scene, pose, exposure: opts.exposure || { mode: 'auto', ev: 0 }, isp: { demosaic: 'mhc', tone: 'standard', sharpen: 0.3, nr: 0.2, saturation: 1, wb: opts.scene3d ? 'auto' : 'scene', ...(opts.isp || {}) }, view: { mode: opts.mode || 'fit', roi: opts.roi }, quality: opts.quality || 'draft' }, (t, f) => log(`${(f * 100).toFixed(0)}% ${t}`));
   log(`done in ${r.ms.toFixed(0)} ms; t=${r.exposure.t.toExponential(2)} iso=${r.exposure.iso} clip=${r.post.stats.clipFrac.toFixed(4)} sources=${r.sources.length}`);
   show('final', { data: r.post.final, w: r.post.w, h: r.post.h });
   show('optical', { data: r.post.optical, w: r.post.ow, h: r.post.oh });
   show('raw', { data: r.post.raw, w: r.post.w, h: r.post.h });
   show('scene', { data: r.scenePreview.data, w: r.scenePreview.w, h: r.scenePreview.h });
-  return { ms: r.ms, t: r.exposure.t, iso: r.exposure.iso, w: r.post.w, h: r.post.h, sources: r.sources.map(s=>[s.tanX.toFixed(3),s.tanY.toFixed(3),s.w.toExponential(2)]), ghosts: r.ghostList.slice(0,6), stats: r.stats };
+  return { awb: r.calibration.awb, focus: camera.lens.focusDist, ex: r.exposure, bins: r.bins && { n: r.bins.n, depths: r.bins.depths.map((d) => Math.round(d)), margin: r.bins.margin }, ms: r.ms, t: r.exposure.t, iso: r.exposure.iso, w: r.post.w, h: r.post.h, sources: r.sources.map(s=>[s.tanX.toFixed(3),s.tanY.toFixed(3),s.w.toExponential(2)]), ghosts: r.ghostList.slice(0,6), stats: r.stats };
 };
 </script></body></html>

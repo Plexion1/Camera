@@ -220,3 +220,106 @@ export function psfPreview(job, c, li, n = 256) {
   }
   return out;
 }
+
+// ============================================================================================ 3D bins
+// A traced depth bin arrives as sparse records (pixel index, coverage alpha, per-sub-band rates). Each
+// colour channel is split into spectral sub-bands; each sub-band is convolved with its own diffraction
+// PSF (λ-weighted inside the band) and its own chromatic geometric spot at the bin depth.
+
+/** sample-index weights of a sub-band: w_i = S_c·T·unit for samples i in the band's bin range */
+function bandWeights(job, c, band) {
+  const S = job.channels[c].S, T = job.trans, U = job.channels[c].unit;
+  const w = new Float64Array(NL);
+  for (let i = band[0]; i < band[1]; i++) w[i] = S[i] * T[i] * U[i];
+  return w;
+}
+function getFDband(job, c, bi) {
+  const N = job.grid.N, band = job.bands[bi];
+  const key = ['band', diffKey(job), job.grid.q.toExponential(6), N, job.fw.toFixed(5), job.channels[c].key, band.join('-'), job.transKey, job.lambdaStep].join('|');
+  return lru(cache.dk, key, () => {
+    const D = lru(cache.diff, diffKey(job), () => diffractionPattern(job.diff), 2);
+    const w = bandWeights(job, c, band);
+    const out = new Float32Array(N * N);
+    let tmp = null, total = 0, kept = 0, farW = 0;
+    const Rcap = nearRadius(D, job.fw, job.grid.q, N);
+    const step = Math.max(1, Math.min(job.lambdaStep || 1, band[1] - band[0]));
+    for (let i = band[0]; i < band[1]; i += step) {
+      let wi = 0;
+      for (let s = 0; s < step && i + s < band[1]; s++) wi += w[i + s];
+      if (wi <= 0) continue;
+      total += wi;
+      const lam = LAMBDA[Math.min(band[1] - 1, i + Math.floor(step / 2))];
+      const r = accumulateDiffraction(D, lam, job.fw, job.grid.q, N, wi, out, tmp, Rcap);
+      tmp = r.tmp; kept += wi * r.kept; farW += wi * (lam / 550);
+    }
+    if (Rcap < N / 2 - 2 && job.spikes !== false && total > 0) {
+      const eh = lru(cache.edges, diffKey(job), () => edgeHistogram(job.diff), 2);
+      const T = lru(cache.spikes, [diffKey(job), job.fw.toFixed(5), job.grid.q.toExponential(6), N, Rcap].join('|'), () => spikeTemplate(eh, job.fw, job.grid.q, N, Rcap), 2);
+      const sc = farW * D.trans;
+      let sT = 0;
+      for (let k = 0; k < out.length; k++) { out[k] += sc * T[k]; sT += T[k]; }
+      kept += sT * sc;
+    }
+    // normalise so that a unit rate image keeps its energy (minus what scatters outside the window)
+    if (total > 0) for (let k = 0; k < out.length; k++) out[k] /= total;
+    const spec = rfft2(out, N);
+    const scatterFrac = total > 0 ? Math.max(0, D.trans - kept / total) : 0;
+    return { spec, total, scatterFrac, trans: D.trans };
+  }, 24);
+}
+function getFGband(job, c, bi, d, spots) {
+  const N = job.grid.N, band = job.bands[bi];
+  const key = ['fgb', JSON.stringify(job.lensSpec), job.fNumber, job.imageZ, JSON.stringify(job.diff.iris), d.toPrecision(6), job.spotGrid, N, job.grid.q.toExponential(6), job.channels[c].key, band.join('-')].join('|');
+  return lru(cache.fg || (cache.fg = new Map()), key, () => {
+    const w = bandWeights(job, c, band);
+    const sw = spotWeights(w, null);
+    const out = new Float32Array(N * N);
+    let used = 0;
+    SPOT_LAMBDAS.forEach((lam, i) => {
+      if (sw[i] < 1e-4 || !spots[i].total) return;
+      rasterSpot(spots[i], 0, 0, job.grid.q, N, sw[i], out);
+      used += sw[i];
+    });
+    if (!used) out[0] = 1;
+    else { let s = 0; for (let i = 0; i < out.length; i++) s += out[i]; s = s || 1; for (let i = 0; i < out.length; i++) out[i] /= s; }
+    return { spec: rfft2(out, N) };
+  }, 48);
+}
+
+/**
+ * job: { grid:{N,q,x0,y0,frame}, channels, trans, transKey, diff, fw, lambdaStep, lensSpec, fNumber, imageZ, pinhole, pinholeR,
+ *        spotGrid, glare, bands:[[i0,i1],...] (sample ranges for channel c), d (bin depth, mm), recs:{n, idx, alpha, vals(n*B)} }
+ */
+export function imageBin(job, c, withAlpha) {
+  const N = job.grid.N, B = job.bands.length;
+  const rec = job.recs;
+  const spots = getSpots(job, job.d);
+  const Z = halfSpec(N);
+  let scatterW = 0, totW = 0;
+  const img = new Float32Array(N * N);
+  for (let b = 0; b < B; b++) {
+    img.fill(0);
+    let any = 0;
+    for (let r = 0; r < rec.n; r++) { const v = rec.vals[r * B + b]; if (v) { img[rec.idx[r]] += v; any += v; } }
+    if (!any) continue;
+    const A = rfft2(img, N);
+    const FD = getFDband(job, c, b);
+    mulInPlace(A, FD.spec);
+    const FG = getFGband(job, c, b, job.d, spots);
+    mulAcc(Z, A, FG.spec);
+    scatterW += FD.scatterFrac * any; totW += any;
+  }
+  const eta = Math.min(0.6, job.glare.eta + (totW ? scatterW / totW : 0) * 0.9);
+  applyGlare(Z, job, eta);
+  const res = { img: crop(irfft2(Z, N), job), alpha: null, eta };
+  if (withAlpha) {
+    img.fill(0);
+    for (let r = 0; r < rec.n; r++) img[rec.idx[r]] += rec.alpha[r];
+    const Aa = rfft2(img, N);
+    const bm = Math.floor(B / 2);
+    mulInPlace(Aa, getFGband(job, c, bm, job.d, spots).spec);
+    mulInPlace(Aa, getFDband(job, c, bm).spec);
+    res.alpha = crop(irfft2(Aa, N), job);
+  }
+  return res;
+}

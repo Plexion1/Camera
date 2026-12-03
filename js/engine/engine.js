@@ -1,15 +1,17 @@
 // Main-thread orchestrator: turns a configuration (camera + scene + exposure + ISP + view) into
 // worker tasks, composites depth layers, runs metering / auto-exposure, ghosts, and the sensor/ISP stage.
 import { deriveCamera, warpTables, invertTable } from './camera.js';
-import { calibrate } from './color.js';
+import { calibrate, estimateIlluminant } from './color.js';
 import { isoGain, readNoiseAt, darkAt, CHANNEL_COLORS } from './sensor.js';
-import { NL, ILLUMINANTS } from './spectra.js';
+import { NL, ILLUMINANTS, LAMBDA, XYZ_TO_SRGB, srgbEncode, toXYZ } from './spectra.js';
+import { M as MB, weightBins, unbin, BIN_LO, BIN_HI } from './bins.js';
+import { smoothGather } from './tracer.js';
 import { panelSpectra, layoutFill } from './display.js';
 
 const QUALITY = {
-  draft: { N: 512, lambdaStep: 4, spotGrid: 22, ghostGrid: 10, maxSources: 6 },
-  standard: { N: 1024, lambdaStep: 2, spotGrid: 36, ghostGrid: 14, maxSources: 10 },
-  high: { N: 2048, lambdaStep: 1, spotGrid: 52, ghostGrid: 18, maxSources: 16 },
+  draft: { N: 512, lambdaStep: 4, spotGrid: 22, ghostGrid: 10, maxSources: 6, SS: 2, gatherStep: 12, gatherRays: 64, bounces: 2, maxBins: 8, maxDepth: 4, nShadow: 4, nRect: 1, bands: 2, nRough: 2 },
+  standard: { N: 1024, lambdaStep: 2, spotGrid: 36, ghostGrid: 14, maxSources: 10, SS: 2, gatherStep: 8, gatherRays: 96, bounces: 3, maxBins: 14, maxDepth: 6, nShadow: 8, nRect: 2, bands: 3, nRough: 4 },
+  high: { N: 2048, lambdaStep: 1, spotGrid: 52, ghostGrid: 18, maxSources: 16, SS: 3, gatherStep: 6, gatherRays: 160, bounces: 3, maxBins: 24, maxDepth: 8, nShadow: 12, nRect: 4, bands: 3, nRough: 6 },
 };
 
 const hexRGB = (h) => [parseInt(h.slice(1, 3), 16) / 255, parseInt(h.slice(3, 5), 16) / 255, parseInt(h.slice(5, 7), 16) / 255];
@@ -79,6 +81,9 @@ function usedComps(layer) {
   return [...s].sort((a, b) => a - b);
 }
 
+function sceneHasFlicker3d(scene) {
+  return scene.lights.some((l) => l.flicker) || scene.materials.some((m) => m.flicker);
+}
 function sceneHasFlicker(scene) {
   return scene.layers.some((l) => l.cards.some((c) => c.flicker || (c.type === 'lights' && c.list.some((x) => x.flicker))));
 }
@@ -165,6 +170,12 @@ export class Engine {
   /** Send a scene to all workers (once per scene key) */
   async loadScene(scene) {
     if (this.sceneKey === scene.key) return;
+    if (scene.type === '3d') {
+      this.sceneKey = scene.key;
+      await this.pool.broadcast('scene3d', { scene });
+      this.optCache = { key: null, data: null };
+      return;
+    }
     for (const l of scene.layers) l.used = usedComps(l);
     this.sceneKey = scene.key;
     const payload = { key: scene.key, scene: { comps: scene.comps.map((c) => ({ spd: c.spd, key: c.key })), layers: scene.layers.map((l) => ({ d: l.d, used: l.used, cards: l.cards })) } };
@@ -190,23 +201,45 @@ export class Engine {
     const body = cam.body;
     // --- colour calibration for white balance
     const wbKey = cfg.isp.wb || 'scene';
-    const wbIllum = wbKey === 'scene' ? scene.illum || ILLUMINANTS.D65.spd : (ILLUMINANTS[wbKey] || ILLUMINANTS.D65).spd;
-    const cal = calibrate(cam.channels, cam.trans, wbIllum);
+    const wbIllum = wbKey === 'scene' || wbKey === 'auto' ? scene.illum || ILLUMINANTS.D65.spd : (ILLUMINANTS[wbKey] || ILLUMINANTS.D65).spd;
+    let cal = calibrate(cam.channels, cam.trans, wbIllum);
     const yW = cam.channels.map((_, c) => (cal.mono ? 1 : 0.2126 * cal.ccm[0][c] + 0.7152 * cal.ccm[1][c] + 0.0722 * cal.ccm[2][c]) * cal.wb[c]);
     // per-(channel, component) scalar rate weights (incl. UDC panel transmission)
     const udcT = cam.info.udcT;
-    const chanW = cam.channels.map((ch) => scene.comps.map((cp) => chanCompWeight(ch, cp.spd, cam.trans) * udcT));
-    // --- metering render (no optics)
+    const is3d = scene.type === '3d';
     onProgress('Metering the scene', 0.02);
-    const Nm = Math.min(512, Math.max(256, G.N / 2));
-    const f = Nm / G.N;
-    const meterJob = {
-      sceneKey: scene.key,
-      rowTiming: { rowOffset: 0, j0: ((G.y0 - body.h / 2) / G.q) * f, rows: (body.h / G.q) * f, span: 1, readout: 0, exposure: 0.01 },
-      meter: { N: Nm, q: G.q / f, x0: G.x0, y0: G.y0, k: cam.k, frame: G.frame.map((v) => Math.round(v * f)), chanW, yW, mainQ: G.q, maxSources: Q.maxSources },
-    };
-    const meterKey = `${scene.key}|${JSON.stringify(meterJob.meter.frame)}|${G.x0.toFixed(6)}|${G.y0.toFixed(6)}|${Nm}|${cam.k}`;
-    const met = await this.pool.run('meter', { job: meterJob, key: meterKey }, { worker: 0, gen });
+    let met, meterJob = null, meterKey = null, chanW = null;
+    if (is3d) {
+      met = await this._meter3d(cfg, cam, G, Q, yW, gen);
+      if (wbKey === 'auto') {
+        // camera-style AWB: grey world over mid-tones (no lamps / clipped areas)
+        const C = cam.channels.length, n = met.pw * met.ph;
+        const lum = Array.from(met.rate).filter((v, i) => !met.isLight[i]).sort((a, b) => a - b);
+        const lo = lum[Math.floor(lum.length * 0.05)] || 0, hi = lum[Math.floor(lum.length * 0.97)] || Infinity;
+        const avg = new Float64Array(C);
+        for (let i = 0; i < n; i++) {
+          if (met.isLight[i] || met.rate[i] < lo || met.rate[i] > hi) continue;
+          for (let c = 0; c < C; c++) { let v = 0; const W = met.Wc[c]; for (let m = 0; m < MB; m++) v += W[m] * met.spec[i * MB + m]; avg[c] += v; }
+        }
+        const est = estimateIlluminant(cam.channels, cam.trans, Array.from(avg));
+        cal = calibrate(cam.channels, cam.trans, est.spd);
+        cal.awb = { cct: est.cct, tint: est.tint };
+        met.preview = xyzPreview(met.X, met.Y, met.Z, met.pw, met.ph, toXYZ(est.spd));
+      }
+    }
+    else {
+      chanW = cam.channels.map((ch) => scene.comps.map((cp) => chanCompWeight(ch, cp.spd, cam.trans) * udcT));
+      const Nm = Math.min(512, Math.max(256, G.N / 2));
+      const f = Nm / G.N;
+      meterJob = {
+        sceneKey: scene.key,
+        rowTiming: { rowOffset: 0, j0: ((G.y0 - body.h / 2) / G.q) * f, rows: (body.h / G.q) * f, span: 1, readout: 0, exposure: 0.01 },
+        meter: { N: Nm, q: G.q / f, x0: G.x0, y0: G.y0, k: cam.k, frame: G.frame.map((v) => Math.round(v * f)), chanW, yW, mainQ: G.q, maxSources: Q.maxSources },
+      };
+      meterKey = `${scene.key}|${JSON.stringify(meterJob.meter.frame)}|${G.x0.toFixed(6)}|${G.y0.toFixed(6)}|${Nm}|${cam.k}`;
+      met = await this.pool.run('meter', { job: meterJob, key: meterKey }, { worker: 0, gen });
+    }
+    if (gen !== this.gen) throw new Error('cancelled');
     // --- exposure
     const ex = cfg.exposure;
     const FW = body.fullWell;
@@ -230,7 +263,7 @@ export class Engine {
     const gain = isoGain(body, iso);
     const clipE = FW / gain;
     const readout = body.shutter === 'global' ? 0 : (body.readoutMs || 10) / 1000;
-    const flicker = sceneHasFlicker(scene);
+    const flicker = is3d ? sceneHasFlicker3d(scene) : sceneHasFlicker(scene);
     const rowTiming = { rowOffset: 0, j0: (G.y0 - body.h / 2) / G.q, rows: body.h / G.q, span: 1, readout, exposure: flicker ? t : 0.01 };
     // --- optical render (cached)
     const job = {
@@ -242,9 +275,13 @@ export class Engine {
       pinhole: cam.pinhole, pinholeR: cam.pinhole ? cfg.camera.lens.pinhole.D / 2 : 0, spotGrid: Q.spotGrid, glare: cam.glare, rowTiming,
       focusLayer: 0,
     };
-    const optKey = JSON.stringify([this.camCache.key, scene.key, G.N, G.q, G.x0, G.y0, G.frame, Q, flicker ? [t, readout] : 0]);
+    const optKey = JSON.stringify([this.camCache.key, scene.key, G.N, G.q, G.x0, G.y0, G.frame, Q, flicker || is3d ? [t, readout] : 0, is3d ? cfg.pose : 0]);
     let opt = this.optCache.key === optKey ? this.optCache.data : null;
     const stats = {};
+    if (!opt && is3d) {
+      opt = await this._optics3d(cfg, cam, G, Q, met, job, { t, clipE, rowTiming }, gen, onProgress, stats);
+      this.optCache = { key: optKey, data: opt };
+    }
     if (!opt) {
       const nL = scene.layers.length;
       const groups = Math.max(1, Math.floor(this.pool.size / C));
@@ -380,6 +417,7 @@ export class Engine {
     onProgress('Done', 1);
     return {
       gen, post, scenePreview: { data: met.preview, w: met.pw, h: met.ph }, cam, geometry: G,
+      meterMap: is3d ? { Y: met.Y, depth: met.depth, w: met.pw, h: met.ph, qm: met.qm, x0: met.x0m, y0: met.y0m } : null, bins: opt.bins || null,
       exposure: { t, iso, ev: Math.log2((100 * (cfg.camera.lens.fNumber || cam.info.N) ** 2) / (t * iso)), clipE, flicker },
       calibration: cal, ghostList: opt.ghostList, sources: opt.sources, stats, ms: performance.now() - t0,
     };
@@ -403,9 +441,345 @@ export class Engine {
     return { img, n, q: G.q };
   }
 
+
+  /** per-channel sensor weights in tracer bins (S·T·unit, mean over each bin) — no UDC factor */
+  _chanBins(cam) {
+    return cam.channels.map((ch) => weightBins(Float64Array.from(LAMBDA, (_, i) => ch.S[i] * cam.trans[i] * ch.unit[i])));
+  }
+
+  /** 3D metering: low-resolution trace of the frame (luminance, preview, depth range, bright regions) */
+  async _meter3d(cfg, cam, G, Q, yW, gen, opts = {}) {
+    const pose = poseRad(cfg.pose);
+    const Nm = opts.Nm || Math.min(512, Math.max(256, G.N / 2));
+    const f = Nm / G.N, qm = G.q / f;
+    const [i0, i1, j0, j1] = G.frame.map((v) => Math.round(v * f));
+    const udcT = cam.info.udcT;
+    const Wc = this._chanBins(cam);
+    const Wlum = new Float64Array(MB);
+    for (let c = 0; c < Wc.length; c++) for (let m = 0; m < MB; m++) Wlum[m] += yW[c] * Wc[c][m] * udcT;
+    const body = cam.body;
+    const rowTiming = { rowOffset: 0, j0: ((G.y0 - body.h / 2) / G.q) * f, rows: (body.h / G.q) * f, span: 1, readout: 0, exposure: 0.01 };
+    const w = i1 - i0, h = j1 - j0;
+    const P = this.pool.size, chunk = Math.ceil(h / P);
+    const tasks = [];
+    for (let k = 0; k < P; k++) {
+      const a = j0 + k * chunk, b = Math.min(j1, a + chunk);
+      if (a >= b) continue;
+      const job = { grid: { N: Nm, q: qm, x0: G.x0, y0: G.y0, k: cam.k }, rows: [a, b], cols: [i0, i1], cam: pose, gatherStep: 6, gatherRays: opts.rays ?? (Q.N <= 512 ? 16 : 32), bounces: 2, Wlum, rowTiming, seed: 7 };
+      tasks.push(this.pool.run('meter3d', { job }, { worker: k, gen }).then((r) => ({ a, r })));
+    }
+    const parts = await Promise.all(tasks);
+    const Y = new Float32Array(w * h), X = new Float32Array(w * h), Z = new Float32Array(w * h), rate = new Float32Array(w * h), depth = new Float32Array(w * h);
+    const spec = new Float32Array(w * h * MB), isLight = new Uint8Array(w * h);
+    let uLo = Infinity, uHi = -Infinity;
+    for (const { a, r } of parts) {
+      const o = (a - j0) * w;
+      Y.set(r.Y, o); X.set(r.X, o); Z.set(r.Z, o); rate.set(r.rate, o); depth.set(r.depth, o); spec.set(r.spec, o * MB); isLight.set(r.isLight, o);
+      uLo = Math.min(uLo, r.uLo); uHi = Math.max(uHi, r.uHi);
+    }
+    // centre-weighted metering with highlights capped (a lamp or the sun does not set the exposure)
+    const vals = [];
+    for (let k = 0; k < rate.length; k += 3) vals.push(Math.max(0, rate[k]));
+    vals.sort((p, q) => p - q);
+    const pct = (p) => vals[Math.min(vals.length - 1, Math.floor(p * vals.length))] || 0;
+    const cap = Math.max(pct(0.5) * 6, pct(0.9) * 1.5);
+    let sw = 0, sm = 0, sl = 0;
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const u = ((i + 0.5) / w - 0.5) * 2, v = ((j + 0.5) / h - 0.5) * 2;
+      const ww = Math.exp(-1.2 * (u * u + v * v));
+      const y = Math.min(cap, Math.max(0, rate[j * w + i]));
+      sw += ww; sm += ww * y; sl += ww * Math.log(y + 1e-30);
+    }
+    const mean = sm / sw, logMean = Math.exp(sl / sw);
+    const preview = xyzPreview(X, Y, Z, w, h);
+    return { mean, logMean, max: pct(1), preview, pw: w, ph: h, Y, X, Z, depth, spec, isLight, rate, uLo, uHi, qm, x0m: G.x0 + i0 * qm, y0m: G.y0 - j0 * qm, i0, j0, Wc, Wlum };
+  }
+
+  /** Fast interactive preview of a 3D scene (no optics/sensor): returns { data RGBA, w, h, Y, depth } */
+  async preview3d(cfg, size = 160) {
+    const gen = this.gen;
+    const cam = this.camera(cfg.camera);
+    await this.loadScene(cfg.scene);
+    const G = this.geometry(cam, { mode: 'fit' }, 'draft');
+    const fr = G.frame;
+    const Nm = Math.max(64, Math.round((size / Math.max(1, fr[1] - fr[0])) * G.N));
+    const cal = calibrate(cam.channels, cam.trans, cfg.scene.illum || ILLUMINANTS.D65.spd);
+    const yW = cam.channels.map((_, c) => (cal.mono ? 1 : 0.2126 * cal.ccm[0][c] + 0.7152 * cal.ccm[1][c] + 0.0722 * cal.ccm[2][c]) * cal.wb[c]);
+    const met = await this._meter3d(cfg, cam, G, QUALITY.draft, yW, gen, { Nm, rays: 8 });
+    return { data: xyzPreview(met.X, met.Y, met.Z, met.pw, met.ph, toXYZ(cfg.scene.illum || ILLUMINANTS.D65.spd)), w: met.pw, h: met.ph, Y: met.Y, depth: met.depth };
+  }
+
+  /** Axial distance to the surface seen at normalised frame position (u, v in 0..1) — for tap-to-focus */
+  async probe(cfg, u, v) {
+    const cam = this.camera(cfg.camera);
+    await this.loadScene(cfg.scene);
+    const b = cam.body;
+    const x = (u - 0.5) * b.w, y = (0.5 - v) * b.h;
+    return this.pool.run('probe', { cam: poseRad(cfg.pose), tx: x / cam.k, ty: y / cam.k }, { worker: 0 });
+  }
+
+  /** 3D optics: depth-binned ray tracing -> per-bin, per-sub-band PSF imaging -> composite; ghosts from lights */
+  async _optics3d(cfg, cam, G, Q, met, job, ex, gen, onProgress, stats) {
+    const scene = cfg.scene;
+    const pose = poseRad(cfg.pose);
+    const C = cam.channels.length, nb = Q.bands;
+    const Wc = met.Wc;
+    // ---- spectral sub-bands per channel (equal response)
+    const bandOf = [], bandSamples = [], alphaBand = [];
+    for (let c = 0; c < C; c++) {
+      const w = Wc[c];
+      const tot = w.reduce((a, b) => a + b, 0) || 1;
+      let cum = 0;
+      const bo = new Int32Array(MB);
+      for (let m = 0; m < MB; m++) { bo[m] = Math.min(nb - 1, Math.floor((nb * (cum + w[m] / 2)) / tot)); cum += w[m]; }
+      bandOf.push(bo);
+      const ranges = [], wsum = [];
+      for (let b = 0; b < nb; b++) {
+        let lo = -1, hi = -1, ws = 0;
+        for (let m = 0; m < MB; m++) if (bo[m] === b && w[m] > 0) { if (lo < 0) lo = m; hi = m; ws += w[m]; }
+        ranges.push(lo < 0 ? [0, 0] : [BIN_LO[lo], BIN_HI[hi]]); wsum.push(ws);
+      }
+      bandSamples.push(ranges);
+      alphaBand.push(wsum.indexOf(Math.max(...wsum)));
+    }
+    const CB = C * nb;
+    const W = [];
+    for (let c = 0; c < C; c++) for (let b = 0; b < nb; b++) W.push(Float64Array.from({ length: MB }, (_, m) => (bandOf[c][m] === b ? Wc[c][m] : 0)));
+    // ---- depth bins (uniform in 1/z so each step changes the defocus blur by ~1.5 px)
+    const Dep = 2 * cam.p.epR, k = cam.k;
+    const uf = isFinite(cam.focusDist) ? 1 / cam.focusDist : 0;
+    const uLo = Math.max(0, (isFinite(met.uLo) ? met.uLo : 0) * 0.9), uHi = Math.max(uLo + 1e-12, (isFinite(met.uHi) ? met.uHi : 0) * 1.1);
+    const duT = (1.5 * G.q) / Math.max(1e-9, Dep * k);
+    const nB = Math.max(1, Math.min(Q.maxBins, Math.ceil((uHi - uLo) / duT) + 1));
+    const du = nB > 1 ? (uHi - uLo) / (nB - 1) : 1;
+    const binDepth = (b) => (nB === 1 ? 1 / Math.max(1e-9, 0.5 * (uLo + uHi)) : 1 / Math.max(1e-9, uLo + b * du));
+    // ---- traced region = frame + blur margin
+    const blurPx = (Dep * k * Math.max(Math.abs(uLo - uf), Math.abs(uHi - uf))) / G.q;
+    const [fi0, fi1, fj0, fj1] = G.frame;
+    const guard = Math.min(fi0, fj0, G.N - fi1, G.N - fj1);
+    const margin = Math.max(2, Math.min(guard - 2, Math.ceil(blurPx / 2) + 4));
+    const ti0 = fi0 - margin, ti1 = fi1 + margin, tj0 = fj0 - margin, tj1 = fj1 + margin;
+    // ghost sources first (quick, needs an idle worker)
+    const thr = (0.8 * ex.clipE) / ex.t;
+    const sources = await this._sources3d(cfg, cam, G, Q, met, thr, pose, gen);
+    // ---- indirect-light gather grid for the whole traced region (computed once, smoothed, shared)
+    const GS = Q.gatherStep;
+    const gi0 = Math.floor(ti0 / GS) - 1, gi1 = Math.ceil(ti1 / GS) + 1, gj0 = Math.floor(tj0 / GS) - 1, gj1 = Math.ceil(tj1 / GS) + 1;
+    const gw = gi1 - gi0, gh = gj1 - gj0;
+    const gP = new Float64Array(gw * gh * 7), gE = new Float64Array(gw * gh * MB), gOK = new Uint8Array(gw * gh);
+    {
+      const per = Math.ceil(gh / (this.pool.size * 2));
+      const gt = [];
+      for (let a = gj0, n = 0; a < gj1; a += per, n++) {
+        const grows = [a, Math.min(gj1, a + per)];
+        gt.push(this.pool.run('gather', { job: { grid: { N: G.N, q: G.q, x0: G.x0, y0: G.y0, k }, cam: pose, gatherStep: GS, gatherRays: Q.gatherRays, bounces: Q.bounces, nShadow: Q.nShadow, nRect: Q.nRect, gcols: [gi0, gi1], grows, seed: cfg.seed || 1 } }, { worker: n % this.pool.size, gen }).then((r) => {
+          const o = (grows[0] - gj0) * gw;
+          gP.set(r.gP, o * 7); gE.set(r.gE, o * MB); gOK.set(r.gOK, o);
+        }));
+      }
+      onProgress('Indirect light', 0.05);
+      await Promise.all(gt);
+      if (gen !== this.gen) throw new Error('cancelled');
+    }
+    const gEs = smoothGather(gP, gE, gOK, gw, gh, 2);
+    const nChunks = this.pool.size * 3, chunk = Math.ceil((tj1 - tj0) / nChunks);
+    const tjob = {
+      gather: { gi0, gj0, gw, gh, gP, gE: gEs, gOK },
+      grid: { N: G.N, q: G.q, x0: G.x0, y0: G.y0, k }, cols: [ti0, ti1], cam: pose, SS: Q.SS, W, bins: { uMin: uLo, du, n: nB },
+      gatherStep: Q.gatherStep, gatherRays: Q.gatherRays, bounces: Q.bounces, rowTiming: ex.rowTiming, maxDepth: Q.maxDepth, nShadow: Q.nShadow, nRect: Q.nRect, nRough: Q.nRough, seed: cfg.seed || 1,
+    };
+    let done = 0;
+    const traces = [];
+    for (let a = tj0, n = 0; a < tj1; a += chunk, n++) {
+      const rows = [a, Math.min(tj1, a + chunk)];
+      traces.push(this.pool.run('trace', { job: { ...tjob, rows } }, { worker: n % this.pool.size, gen }).then((r) => { done++; onProgress(`Ray tracing the scene (${Math.round((100 * done) / traces.length)}%)`, 0.05 + 0.45 * (done / traces.length)); return r; }));
+    }
+    // ghosts from lights / sun / bright regions run alongside
+    const ghostP = this._runGhosts(cfg, cam, G, Q, job, sources, gen);
+    const parts = await Promise.all(traces);
+    if (gen !== this.gen) throw new Error('cancelled');
+    // ---- image each (bin, channel)
+    const groups = Math.max(1, Math.floor(this.pool.size / C));
+    const tasks = [];
+    let ldone = 0;
+    for (let b = 0; b < nB; b++) {
+      let n = 0;
+      for (const p of parts) n += p[b].n;
+      if (!n) continue;
+      const idx = new Int32Array(n), alpha = new Float32Array(n);
+      { let o = 0; for (const p of parts) { idx.set(p[b].idx, o); alpha.set(p[b].alpha, o); o += p[b].n; } }
+      for (let c = 0; c < C; c++) {
+        const vals = new Float32Array(n * nb);
+        let o = 0;
+        for (const p of parts) {
+          const pv = p[b].vals, pn = p[b].n;
+          for (let r = 0; r < pn; r++) for (let bb = 0; bb < nb; bb++) vals[(o + r) * nb + bb] = pv[r * CB + c * nb + bb];
+          o += pn;
+        }
+        const ljob = { ...job, bands: bandSamples[c], alphaBand: alphaBand[c], d: Math.min(1e9, binDepth(b)), recs: { n, idx: c === 0 ? idx : idx.slice(), alpha: c === 0 ? alpha : alpha.slice(), vals } };
+        const wk = (c % this.pool.size) + C * (b % groups);
+        tasks.push(this.pool.run('layer3d', { job: ljob, c, withAlpha: b > 0 && c === 0 }, { worker: wk, gen, transfer: [vals.buffer] }).then((r) => {
+          ldone++; onProgress(`Optics: depth layer ${b + 1}/${nB}`, 0.5 + 0.3 * (ldone / (nB * C)));
+          return { b, c, r };
+        }));
+      }
+    }
+    const results = await Promise.all(tasks);
+    if (gen !== this.gen) throw new Error('cancelled');
+    const nPix = G.rw * G.rh;
+    const chans = Array.from({ length: C }, () => new Float32Array(nPix));
+    const byBin = new Map();
+    for (const { b, c, r } of results) {
+      if (!byBin.has(b)) byBin.set(b, {});
+      const e = byBin.get(b);
+      e[c] = r.img; if (r.alpha) e.alpha = r.alpha;
+      stats[c] = { eta: r.eta };
+    }
+    const order = [...byBin.keys()].sort((p, q) => p - q);
+    order.forEach((b, n) => {
+      const e = byBin.get(b), a = e.alpha;
+      for (let c = 0; c < C; c++) {
+        const img = e[c], o = chans[c];
+        if (!img) continue;
+        if (n === 0 || !a) for (let q = 0; q < nPix; q++) o[q] += img[q];
+        else for (let q = 0; q < nPix; q++) o[q] = o[q] * (1 - Math.min(1, Math.max(0, a[q]))) + img[q];
+      }
+    });
+    const { ghosts, ghostList } = await ghostP;
+    return { chans, ghosts, ghostList, sources, bins: { n: nB, uLo, du, depths: order.map(binDepth), margin } };
+  }
+
+  /** Ghost sources for a 3D scene: every lamp / panel light / the sun (even outside the frame, if not hidden) + bright extended regions */
+  async _sources3d(cfg, cam, G, Q, met, thr, pose, gen) {
+    if (cam.pinhole || cfg.ghosts === false) return [];
+    const sc = cfg.scene;
+    const B = basis(pose);
+    const pxSolid = (G.q / cam.k) ** 2;
+    const halfDiag = Math.hypot(cam.body.w, cam.body.h) / 2 / cam.k;
+    const cand = [];
+    const add = (dir, dist, L, omega, obj) => {
+      const zc = dir[0] * B.f[0] + dir[1] * B.f[1] + dir[2] * B.f[2];
+      if (zc < 0.1) return;
+      const tx = (dir[0] * B.r[0] + dir[1] * B.r[1] + dir[2] * B.r[2]) / zc, ty = (dir[0] * B.u[0] + dir[1] * B.u[1] + dir[2] * B.u[2]) / zc;
+      if (Math.hypot(tx, ty) > 1.6 * halfDiag + 0.05) return;
+      let rate = 0;
+      for (let m = 0; m < MB; m++) rate += met.Wlum[m] * L[m];
+      const flux = (rate * omega) / pxSolid;
+      if (flux < 0.5 * thr) return;
+      cand.push({ dir, dist, obj, tanX: tx, tanY: ty, spdBins: L.map((v) => (v * omega) / pxSolid), flux });
+    };
+    for (const l of sc.lights) {
+      const v = [l.c[0] - pose.pos[0], l.c[1] - pose.pos[1], l.c[2] - pose.pos[2]];
+      const d = Math.hypot(...v), dir = v.map((x) => x / d);
+      let omega;
+      if (l.type === 'sphere') {
+        if (d <= l.r) continue;
+        omega = (Math.PI * l.r * l.r) / (d * d);
+        if (l.prof) omega *= profile(l.prof, dir.map((x) => -x));
+      } else {
+        const cosL = -(dir[0] * l.n[0] + dir[1] * l.n[1] + dir[2] * l.n[2]);
+        const c2 = l.twoSided ? Math.abs(cosL) : cosL;
+        if (c2 <= 0) continue;
+        omega = (l.area * c2) / (d * d);
+      }
+      add(dir, d - (l.r || 0) * 1.01, l.L, omega, l.obj);
+    }
+    if (sc.sun) {
+      const Om = 2 * Math.PI * (1 - sc.sun.cosR);
+      add(sc.sun.dir, Infinity, sc.sun.E.map((v) => v / Om), Om, -1);
+    }
+    cand.sort((a, b) => b.flux - a.flux);
+    cand.length = Math.min(cand.length, Q.maxSources);
+    let vis = [];
+    if (cand.length) vis = await this.pool.run('lightvis', { cam: pose, list: cand.map((c) => ({ dir: c.dir, dist: c.dist, obj: c.obj })) }, { worker: 0, gen });
+    const out = [];
+    cand.forEach((c, i) => { if (vis[i] > 0.01) out.push({ tanX: c.tanX, tanY: c.tanY, spd: Array.from(unbin(c.spdBins.map((v) => v * vis[i]))), w: c.flux * vis[i], kind: 'light' }); });
+    // bright extended regions (sky, windows, screens) from the metering trace, 8x8 tiles
+    const w = met.pw, h = met.ph, T = 8, area = (met.qm / G.q) ** 2;
+    const tiles = new Map();
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const o = j * w + i;
+      if (met.isLight[o] || met.rate[o] < thr) continue;
+      const key = ((j / T) | 0) * 4096 + ((i / T) | 0);
+      let t = tiles.get(key);
+      if (!t) { t = { w: 0, x: 0, y: 0, s: new Float64Array(MB) }; tiles.set(key, t); }
+      const y = met.rate[o];
+      t.w += y; t.x += y * (met.x0m + (i + 0.5) * met.qm); t.y += y * (met.y0m - (j + 0.5) * met.qm);
+      for (let m = 0; m < MB; m++) t.s[m] += met.spec[o * MB + m] * area;
+    }
+    const tl = [...tiles.values()].sort((a, b) => b.w - a.w).slice(0, Math.max(0, Q.maxSources - out.length));
+    for (const t of tl) out.push({ tanX: t.x / t.w / cam.k, tanY: t.y / t.w / cam.k, spd: Array.from(unbin(t.s)), w: t.w, kind: 'region' });
+    return out;
+  }
+
+  _runGhosts(cfg, cam, G, Q, job, sources, gen) {
+    const udcT = cam.info.udcT;
+    const ghostP = [];
+    if (sources.length && cfg.ghosts !== false) {
+      const per = Math.ceil(sources.length / this.pool.size);
+      for (let w = 0; w < this.pool.size; w++) {
+        const sub = sources.slice(w * per, (w + 1) * per);
+        if (!sub.length) continue;
+        const gjob = {
+          lensSpec: cam.spec, fNumber: cfg.camera.lens.fNumber, imageZ: cam.imageZ, pinhole: cam.pinhole, diff: cam.diff,
+          channels: job.channels, trans: cam.trans, grid: { q: G.q, x0: G.ox0, y0: G.oy0, frame: [0, G.ow, 0, G.oh] },
+          ghost: { sensorR: cam.body.sensorR ?? 0.03, grid: Q.ghostGrid, maxPairs: 80 },
+        };
+        ghostP.push(this.pool.run('ghosts', { job: gjob, sources: sub }, { worker: (w + 1) % this.pool.size, gen }));
+      }
+    }
+    return Promise.all(ghostP).then((gres) => {
+      let ghosts = null; const ghostList = [];
+      if (gres.length) {
+        const C = cam.channels.length;
+        ghosts = Array.from({ length: C }, () => new Float32Array(G.ow * G.oh));
+        for (const g of gres) { g.imgs.forEach((im, c) => { const o = ghosts[c]; for (let k = 0; k < o.length; k++) o[k] += im[k] * udcT; }); ghostList.push(...g.list); }
+        ghostList.sort((a, b) => b.strength - a.strength);
+      }
+      return { ghosts, ghostList };
+    });
+  }
+
   optimizeLens(spec, vars, opts, iterations, onProgress) {
     return this.pool.run('optimize', { spec, vars, opts, iterations }, { onProgress });
   }
+}
+
+const D2R = Math.PI / 180;
+function poseRad(p = {}) { return { pos: p.pos || [0, 1500, -3000], yaw: (p.yaw || 0) * D2R, pitch: (p.pitch || 0) * D2R, roll: (p.roll || 0) * D2R }; }
+function basis(c) {
+  const f = [Math.sin(c.yaw) * Math.cos(c.pitch), Math.sin(c.pitch), Math.cos(c.yaw) * Math.cos(c.pitch)];
+  let r = [Math.cos(c.yaw), 0, -Math.sin(c.yaw)];
+  let u = [f[1] * r[2] - f[2] * r[1], f[2] * r[0] - f[0] * r[2], f[0] * r[1] - f[1] * r[0]];
+  if (c.roll) { const cs = Math.cos(c.roll), sn = Math.sin(c.roll); const r2 = r.map((v, i) => cs * v + sn * u[i]), u2 = u.map((v, i) => -sn * r[i] + cs * v); r = r2; u = u2; }
+  return { f, r, u };
+}
+function profile(p, w) {
+  const c = w[0] * p.dir[0] + w[1] * p.dir[1] + w[2] * p.dir[2];
+  if (c >= p.cosIn) return 1;
+  if (c <= p.cosOut) return p.back ?? 0;
+  const t = (c - p.cosOut) / (p.cosIn - p.cosOut);
+  return (p.back ?? 0) + (1 - (p.back ?? 0)) * t * t * (3 - 2 * t);
+}
+/** XYZ (absolute) -> display-referred sRGB preview with a global exposure key and gentle highlight roll-off */
+function xyzPreview(X, Y, Z, w, h, white) {
+  // von Kries adaptation of the scene white to D65 (approximate visual adaptation)
+  let ax = 1, az = 1;
+  if (white) { const d = toXYZ(ILLUMINANTS.D65.spd), wn = white.map((v) => v / white[1]), dn = d.map((v) => v / d[1]); ax = dn[0] / wn[0]; az = dn[2] / wn[2]; }
+  let sl = 0, n = 0;
+  for (let i = 0; i < Y.length; i++) { sl += Math.log(Math.max(Y[i], 1e-6)); n++; }
+  const key = Math.exp(sl / Math.max(1, n));
+  const scale = 0.18 / Math.max(1e-9, key);
+  const out = new Uint8ClampedArray(w * h * 4);
+  const tm = (v) => { v = Math.max(0, v); return 255 * srgbEncode(v / (1 + v / 4)); };
+  for (let i = 0; i < w * h; i++) {
+    const x = X[i] * scale * ax, y = Y[i] * scale, z = Z[i] * scale * az;
+    out[i * 4] = tm(XYZ_TO_SRGB[0][0] * x + XYZ_TO_SRGB[0][1] * y + XYZ_TO_SRGB[0][2] * z);
+    out[i * 4 + 1] = tm(XYZ_TO_SRGB[1][0] * x + XYZ_TO_SRGB[1][1] * y + XYZ_TO_SRGB[1][2] * z);
+    out[i * 4 + 2] = tm(XYZ_TO_SRGB[2][0] * x + XYZ_TO_SRGB[2][1] * y + XYZ_TO_SRGB[2][2] * z);
+    out[i * 4 + 3] = 255;
+  }
+  return out;
 }
 
 function interpRI(field, r) {

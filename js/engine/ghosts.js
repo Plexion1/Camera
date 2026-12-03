@@ -43,7 +43,7 @@ export function computeGhosts(job, sources) {
   // spectral weight per (pair, channel, component): Σ_λ W_ck(λ) Ra(λ) Rb(λ)
   const Wck = [];
   for (let c = 0; c < C; c++) {
-    Wck.push(job.comps.map((cp) => {
+    Wck.push((job.comps || []).map((cp) => {
       const w = new Float64Array(NL);
       for (let i = 0; i < NL; i++) w[i] = job.channels[c].S[i] * cp.spd[i] * job.trans[i] * job.channels[c].unit[i];
       return w;
@@ -75,6 +75,12 @@ export function computeGhosts(job, sources) {
       let any = 0;
       for (let c = 0; c < C; c++) {
         let s = 0;
+        if (src.spd) {
+          const S = job.channels[c].S, U = job.channels[c].unit, T = job.trans, Ra = R[pr.a], Rb = R[pr.b];
+          for (let i = 0; i < NL; i++) s += S[i] * T[i] * U[i] * src.spd[i] * Ra[i] * Rb[i];
+          amp[c] = s; any = Math.max(any, s);
+          continue;
+        }
         for (let k = 0; k < job.comps.length; k++) {
           const cf = src.coef[k];
           if (!cf) continue;

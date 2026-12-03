@@ -110,3 +110,39 @@ export const WB_PRESETS = {
   LED2700: 'Warm LED 2700K',
   HPS: 'Sodium street light',
 };
+
+/**
+ * Auto white balance (illuminant estimation, as camera AWB does): compares the robust grey-world
+ * channel averages of the scene with the camera's response to candidate illuminants along the
+ * Planckian/daylight locus (2000–12000 K) with a green–magenta tint, and returns the best match.
+ * chanAvg: per-channel mean signal over mid-tone pixels.
+ */
+export function estimateIlluminant(channels, trans, chanAvg) {
+  const C = channels.length;
+  if (C < 2) return { spd: ILLUMINANTS.D65.spd, cct: 6504, tint: 0 };
+  const planckN = (l, T) => 1 / (Math.pow(l * 1e-9, 5) * (Math.exp(1.4388e-2 / (l * 1e-9 * T)) - 1));
+  const d65 = ILLUMINANTS.D65.spd;
+  const cands = [];
+  for (let T = 2000; T <= 12000; T *= 1.04) {
+    for (const tint of [-0.12, -0.06, 0, 0.06, 0.12]) {
+      const spd = Float64Array.from(LAMBDA, (l, i) => {
+        const base = T < 4000 ? planckN(l, T) / planckN(560, T) : (d65[i] * planckN(l, T)) / planckN(l, 6504) / ((planckN(560, T) / planckN(560, 6504)));
+        return base * (1 + tint * Math.exp(-0.5 * ((l - 535) / 45) ** 2));
+      });
+      cands.push({ T, tint, spd });
+    }
+  }
+  const resp = (spd) => channels.map((ch) => { let s = 0; for (let i = 0; i < NL; i++) s += ch.S[i] * trans[i] * spd[i] * (ch.unit ? ch.unit[i] : 1); return s; });
+  const norm = (v) => { const g = v.reduce((a, b) => a + Math.log(Math.max(b, 1e-30)), 0) / v.length; return v.map((x) => Math.log(Math.max(x, 1e-30)) - g); };
+  const target = norm(chanAvg);
+  let best = null, bd = Infinity;
+  for (const c of cands) {
+    const r = norm(resp(c.spd));
+    let d = 0;
+    for (let k = 0; k < C; k++) d += (r[k] - target[k]) ** 2;
+    // prior: real scenes are rarely strongly tinted
+    d += 0.4 * c.tint * c.tint;
+    if (d < bd) { bd = d; best = c; }
+  }
+  return { spd: best.spd, cct: Math.round(best.T), tint: best.tint };
+}

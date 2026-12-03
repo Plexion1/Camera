@@ -1,5 +1,6 @@
 // Web Worker entry: receives scenes and render tasks from the main-thread engine.
-import { imageLayer, psfPreview, renderLayer, makeRowFactor } from './layer.js';
+import { imageLayer, psfPreview, renderLayer, makeRowFactor, imageBin } from './layer.js';
+import { loadScene3D, traceBlock, traceMeter, probeDepth, sceneLoaded, lightVisibility, gatherGrid } from './tracer.js';
 import { renderCards } from './cards.js';
 import { computeGhosts } from './ghosts.js';
 import { runPost } from './post.js';
@@ -128,7 +129,7 @@ self.onmessage = (e) => {
         break;
       }
       case 'ghosts': {
-        const job = withScene(msg.job);
+        const job = msg.job.sceneKey ? withScene(msg.job) : msg.job;
         result = computeGhosts(job, msg.sources);
         transfer = result.imgs.map((a) => a.buffer);
         break;
@@ -148,6 +149,36 @@ self.onmessage = (e) => {
         const r = optimize(msg.spec, msg.vars, msg.opts, msg.iterations, (it, merit) => self.postMessage({ id: msg.id, progress: { it, merit } }));
         result = r; break;
       }
+      case 'scene3d':
+        if (!sceneLoaded(msg.scene.key)) loadScene3D(msg.scene);
+        result = true; break;
+      case 'trace': {
+        const rf = makeRowFactor(msg.job);
+        const bins = traceBlock(msg.job, rf);
+        result = bins;
+        for (const b of bins) transfer.push(b.idx.buffer, b.alpha.buffer, b.vals.buffer);
+        break;
+      }
+      case 'meter3d': {
+        const r = traceMeter(msg.job, makeRowFactor(msg.job));
+        result = r;
+        transfer = [r.Y.buffer, r.X.buffer, r.Z.buffer, r.rate.buffer, r.depth.buffer, r.spec.buffer, r.isLight.buffer];
+        break;
+      }
+      case 'layer3d': {
+        const r = imageBin(msg.job, msg.c, msg.withAlpha);
+        result = r;
+        transfer = [r.img.buffer];
+        if (r.alpha) transfer.push(r.alpha.buffer);
+        break;
+      }
+      case 'gather': {
+        const r = gatherGrid(msg.job);
+        result = r; transfer = [r.gP.buffer, r.gE.buffer, r.gOK.buffer];
+        break;
+      }
+      case 'probe': result = probeDepth(msg.cam, msg.tx, msg.ty); break;
+      case 'lightvis': result = lightVisibility(msg.cam, msg.list); break;
       default: throw new Error('unknown task ' + msg.type);
     }
     self.postMessage({ id: msg.id, result }, transfer);
