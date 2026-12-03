@@ -96,7 +96,7 @@ export function diffractionPattern(p) {
  * accumulating `weight * PSF` into `out` (N x N, origin at [0,0], wrapped). fw = working focal distance (mm).
  * Uses exact box integration of the piecewise-constant pattern (separable).
  */
-export function accumulateDiffraction(D, lam, fw, q, N, weight, out, tmp) {
+export function accumulateDiffraction(D, lam, fw, q, N, weight, out, tmp, Rcap = Infinity) {
   // choose pattern (nearest wavelength when several were computed for a phase screen)
   let pat = D.pats[0];
   for (const p of D.pats) if (Math.abs(p.lambda - lam) < Math.abs(pat.lambda - lam)) pat = p;
@@ -104,7 +104,7 @@ export function accumulateDiffraction(D, lam, fw, q, N, weight, out, tmp) {
   const delta = (lam * 1e-6) * fw * D.dnu; // mm in the image per pattern sample
   const s = q / delta; // pattern samples per fine pixel
   const halfExt = (M / 2) * delta; // mm
-  const R = Math.min(N / 2 - 1, Math.floor(halfExt / q));
+  const R = Math.min(N / 2 - 1, Math.floor(halfExt / q), Rcap);
   const W = 2 * R + 1;
   // x-pass: for each pattern row, integrate into W target columns
   // target col t (−R..R) covers pattern coords [ (t-0.5)s + M/2 , (t+0.5)s + M/2 ] in sample units where sample k spans [k, k+1)
@@ -147,6 +147,12 @@ export function accumulateDiffraction(D, lam, fw, q, N, weight, out, tmp) {
   return { kept, tmp };
 }
 
+/** Near-field window radius (pixels) common to all wavelengths (set by the shortest one). */
+export function nearRadius(D, fw, q, N, lamMin = 400) {
+  const delta = lamMin * 1e-6 * fw * D.dnu;
+  return Math.min(N / 2 - 1, Math.floor(((D.M / 2) * delta) / q));
+}
+
 /**
  * Rasterise a geometric spot (pupilGrid result) into an N x N wrapped grid with pitch q (mm),
  * centred on (cx, cy) mm. Energy-conserving: each pupil cell's flux is spread over its image quad.
@@ -156,7 +162,8 @@ export function rasterSpot(gr, cx, cy, q, N, weight, out) {
   const n1 = g + 1;
   const tot = gr.total || 1;
   const splat = (x, y, w) => {
-    const fx = (x - cx) / q, fy = -(y - cy) / q; // image y up -> grid rows down
+    // the optics form an inverted image; cameras display it rotated 180° (upright): negate both axes
+    const fx = (cx - x) / q, fy = (y - cy) / q;
     const x0 = Math.floor(fx), y0 = Math.floor(fy);
     const tx = fx - x0, ty = fy - y0;
     if (Math.abs(fx) > N / 2 - 2 || Math.abs(fy) > N / 2 - 2) return;

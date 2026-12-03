@@ -1,11 +1,12 @@
 // Per-depth-layer optical imaging (runs inside a worker).
 import { rfft2, irfft2, halfSpec, mulAcc, mulInPlace } from './fft.js';
 import { renderCards } from './cards.js';
-import { diffractionPattern, accumulateDiffraction, rasterSpot, axialSpots, spotWeights, glareOTF, lensForJob, SPOT_LAMBDAS } from './optics.js';
+import { diffractionPattern, accumulateDiffraction, rasterSpot, axialSpots, spotWeights, glareOTF, lensForJob, SPOT_LAMBDAS, nearRadius } from './optics.js';
+import { edgeHistogram, spikeTemplate } from './farfield.js';
 import { LAMBDA, NL, ILLUMINANTS } from './spectra.js';
 import { makeIris } from './aperture.js';
 
-const cache = { diff: new Map(), dk: new Map(), spots: new Map() };
+const cache = { diff: new Map(), dk: new Map(), spots: new Map(), edges: new Map(), spikes: new Map() };
 function lru(map, key, make, max = 6) {
   if (map.has(key)) { const v = map.get(key); map.delete(key); map.set(key, v); return v; }
   const v = make();
@@ -74,23 +75,34 @@ function getFD(job, c, k) {
     const D = lru(cache.diff, diffKey(job), () => diffractionPattern(job.diff), 2);
     const w = weightsCK(job, c, k);
     const out = new Float32Array(N * N);
-    let tmp = null, total = 0, kept = 0;
+    let tmp = null, total = 0, kept = 0, farW = 0;
     const step = job.lambdaStep || 1;
+    const Rcap = nearRadius(D, job.fw, job.grid.q, N);
     for (let i = 0; i < NL; i += step) {
       let wi = 0;
       for (let s = 0; s < step && i + s < NL; s++) wi += w[i + s];
       if (wi <= 0) continue;
       total += wi;
       const lam = LAMBDA[Math.min(NL - 1, i + Math.floor(step / 2))];
-      const r = accumulateDiffraction(D, lam, job.fw, job.grid.q, N, wi, out, tmp);
+      const r = accumulateDiffraction(D, lam, job.fw, job.grid.q, N, wi, out, tmp, Rcap);
       tmp = r.tmp; kept += wi * r.kept;
+      farW += wi * (lam / 550);
+    }
+    // far-field edge-diffraction spikes beyond the FFT window (sunstars, UDC streaks)
+    if (Rcap < N / 2 - 2 && job.spikes !== false) {
+      const eh = lru(cache.edges, diffKey(job), () => edgeHistogram(job.diff), 2);
+      const T = lru(cache.spikes, [diffKey(job), job.fw.toFixed(5), job.grid.q.toExponential(6), N, Rcap].join('|'), () => spikeTemplate(eh, job.fw, job.grid.q, N, Rcap), 2);
+      const sc = farW * D.trans;
+      let sT = 0;
+      for (let k = 0; k < out.length; k++) { out[k] += sc * T[k]; sT += T[k]; }
+      kept += sT * sc;
     }
     // energy scattered outside the computed PSF window (plus transmission loss) is not returned here;
     // the far-field part becomes veiling glare in the OTF (energy conservation).
     const spec = rfft2(out, N);
     const scatterFrac = total > 0 ? Math.max(0, D.trans - kept / total) : 0;
     return { spec, total, kept, scatterFrac, trans: D.trans };
-  }, 12);
+  }, 16);
 }
 
 /** geometric spots for layer depth (cached) */

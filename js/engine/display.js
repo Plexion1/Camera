@@ -171,7 +171,8 @@ export function renderDisplay(disp, target) {
     for (let cy = 0; cy < vh; cy++) for (let cx = 0; cx < vw; cx++) {
       const px = (cxa + cx) * lay.cw + e.px[0], py = (cya + cy) * lay.ch + e.px[1];
       if (px >= disp.wPx || py >= disp.hPx) continue;
-      const o = (py * disp.wPx + px) * 3;
+      // content may be stored at a lower resolution than the panel (cw x ch): nearest content pixel
+      const o = disp.cw ? ((Math.floor((py * disp.ch) / disp.hPx) * disp.cw + Math.floor((px * disp.cw) / disp.wPx)) * 3) : (py * disp.wPx + px) * 3;
       let v;
       if (ch < 3) v = disp.content[o + ch];
       else v = Math.min(disp.content[o], disp.content[o + 1], disp.content[o + 2]);

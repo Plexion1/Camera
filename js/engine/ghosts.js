@@ -9,7 +9,7 @@ const RR = new Float64Array(6);
 /** Per-surface reflectance spectra (sampled on LAMBDA). Index L.n = sensor. */
 function reflectances(L, sensorR) {
   const out = [];
-  const nIdxAt = LAMBDA.map((l) => mediaIndices(L, l));
+  const nIdxAt = Array.from(LAMBDA, (l) => mediaIndices(L, l));
   for (let i = 0; i < L.n; i++) {
     const r = new Float64Array(NL);
     for (let k = 0; k < NL; k++) {
@@ -58,6 +58,8 @@ export function computeGhosts(job, sources) {
     if (mx < 2e-7) continue;
     pairs.push({ a, b, mx });
   }
+  pairs.sort((u, v) => v.mx - u.mx);
+  if (pairs.length > (job.ghost.maxPairs || 80)) pairs.length = job.ghost.maxPairs || 80;
   const g = job.ghost.grid || 16;
   const n1 = g + 1;
   const pts = new Float64Array(2 * n1 * n1), ok = new Uint8Array(n1 * n1);
@@ -102,8 +104,9 @@ export function computeGhosts(job, sources) {
       for (let j = 0; j < g; j++) for (let i = 0; i < g; i++) {
         const a = j * n1 + i, b = a + 1, c2 = a + n1, d = c2 + 1;
         if (!(ok[a] && ok[b] && ok[c2] && ok[d])) continue;
-        const X = [pts[2 * a], pts[2 * b], pts[2 * d], pts[2 * c2]].map((v) => (v - x0) / q - i0);
-        const Y = [pts[2 * a + 1], pts[2 * b + 1], pts[2 * d + 1], pts[2 * c2 + 1]].map((v) => (y0 - v) / q - j0);
+        // traced positions are inverted; the displayed image is rotated 180°
+        const X = [pts[2 * a], pts[2 * b], pts[2 * d], pts[2 * c2]].map((v) => (-v - x0) / q - i0);
+        const Y = [pts[2 * a + 1], pts[2 * b + 1], pts[2 * d + 1], pts[2 * c2 + 1]].map((v) => (y0 + v) / q - j0);
         const area = Math.abs((X[0] * Y[1] - X[1] * Y[0]) + (X[1] * Y[2] - X[2] * Y[1]) + (X[2] * Y[3] - X[3] * Y[2]) + (X[3] * Y[0] - X[0] * Y[3])) / 2;
         const e = cellFrac;
         energy += e;

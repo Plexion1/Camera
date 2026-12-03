@@ -1,0 +1,32 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>dev render</title></head>
+<body style="background:#111;color:#ccc;font:12px monospace">
+<div id="log"></div>
+<canvas id="final"></canvas><canvas id="optical"></canvas><canvas id="raw"></canvas><canvas id="scene"></canvas>
+<script type="module">
+import { Engine } from './js/engine/engine.js';
+import { BODIES } from './js/engine/sensor.js';
+import { specForFocal } from './js/engine/lenses.js';
+import { buildScene } from './js/scenes/index.js';
+const log = (s) => { document.getElementById('log').innerHTML += s + '<br>'; console.log(s); };
+const show = (id, img) => { const c = document.getElementById(id); c.width = img.w; c.height = img.h; c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(img.data), img.w, img.h), 0, 0); };
+window.runTest = async (opts = {}) => {
+  const eng = window.eng || (window.eng = new Engine({}));
+  const body = BODIES[opts.body || 'ffMirrorless'];
+  const camera = { body, lens: { spec: specForFocal(opts.design || 'dg50', opts.efl || 50), fNumber: opts.N || 2.8, focusDist: 2000 },
+    iris: { shape: 'blades', blades: 7, roundness: 0.2 }, protector: { type: 'none' }, udc: { panel: null } };
+  const k = opts.efl || 50;
+  const scene = buildScene(opts.scene || 'chart', opts.params || {}, { hTan: body.w / 2 / k, vTan: body.h / 2 / k });
+  camera.lens.focusDist = scene.focusDist;
+  if (opts.udc) camera.udc = opts.udc;
+  if (opts.protector) camera.protector = opts.protector;
+  if (opts.iris) camera.iris = opts.iris;
+  const r = await eng.render({ camera, scene, exposure: { mode: 'auto', ev: 0 }, isp: { demosaic: 'mhc', tone: 'standard', sharpen: 0.3, nr: 0.2, saturation: 1, wb: 'scene' }, view: { mode: opts.mode || 'fit', roi: opts.roi }, quality: opts.quality || 'draft' }, (t, f) => log(`${(f * 100).toFixed(0)}% ${t}`));
+  log(`done in ${r.ms.toFixed(0)} ms; t=${r.exposure.t.toExponential(2)} iso=${r.exposure.iso} clip=${r.post.stats.clipFrac.toFixed(4)} sources=${r.sources.length}`);
+  show('final', { data: r.post.final, w: r.post.w, h: r.post.h });
+  show('optical', { data: r.post.optical, w: r.post.ow, h: r.post.oh });
+  show('raw', { data: r.post.raw, w: r.post.w, h: r.post.h });
+  show('scene', { data: r.scenePreview.data, w: r.scenePreview.w, h: r.scenePreview.h });
+  return { ms: r.ms, t: r.exposure.t, iso: r.exposure.iso, w: r.post.w, h: r.post.h, sources: r.sources.map(s=>[s.tanX.toFixed(3),s.tanY.toFixed(3),s.w.toExponential(2)]), ghosts: r.ghostList.slice(0,6), stats: r.stats };
+};
+</script></body></html>

@@ -171,7 +171,7 @@ function renderImage(card, target) {
       const a = acc4[3] * inv;
       if (a <= 0) continue;
       const idx = j * N + i;
-      for (const c of target.comps) if (c) c[idx] *= 1 - a;
+      if (!card.additive) for (const c of target.comps) if (c) c[idx] *= 1 - a;
       if (card.mode === 'albedo') {
         // basis weights from linear albedo (computed by the scene into compIdx order r,g,b via its matrix)
         const r = acc4[0] * inv, g = acc4[1] * inv, b = acc4[2] * inv;
@@ -181,7 +181,7 @@ function renderImage(card, target) {
       } else {
         bufs[0][idx] += acc4[0] * inv * gain; bufs[1][idx] += acc4[1] * inv * gain; bufs[2][idx] += acc4[2] * inv * gain;
       }
-      if (target.alpha) target.alpha[idx] = Math.min(1, target.alpha[idx] * (1 - a) + a);
+      if (target.alpha && !card.additive) target.alpha[idx] = Math.min(1, target.alpha[idx] * (1 - a) + a);
     }
   }
 }
