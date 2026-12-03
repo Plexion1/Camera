@@ -32,14 +32,14 @@ class Pool {
   }
   get size() { return this.workers.length; }
   /** queue a task on worker `wi` (or the least loaded one) */
-  run(type, payload, { worker = -1, transfer = [], gen = 0, onProgress } = {}) {
+  run(type, payload, { worker = -1, transfer = [], gen = 0, onProgress, steal = false } = {}) {
     const id = this.seq++;
     let slot;
     if (worker >= 0) slot = this.workers[worker % this.workers.length];
     else slot = this.workers.reduce((a, b) => (a.queue.length + (a.busy ? 1 : 0) <= b.queue.length + (b.busy ? 1 : 0) ? a : b));
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, onProgress });
-      slot.queue.push({ id, msg: { id, type, ...payload }, transfer, gen });
+      slot.queue.push({ id, msg: { id, type, ...payload }, transfer, gen, steal });
       this._pump(slot);
     });
   }
@@ -53,7 +53,14 @@ class Pool {
     }
   }
   _pump(slot) {
-    if (slot.busy || !slot.queue.length) return;
+    if (slot.busy) return;
+    if (!slot.queue.length) {
+      // idle: take a stealable task (one that needs no worker-local state) from the busiest queue
+      let from = null, best = 0;
+      for (const o of this.workers) { const n = o.queue.reduce((a, t) => a + (t.steal ? 1 : 0), 0); if (n > best) { best = n; from = o; } }
+      if (!from) return;
+      for (let i = from.queue.length - 1; i >= 0; i--) if (from.queue[i].steal) { slot.queue.push(from.queue.splice(i, 1)[0]); break; }
+    }
     const t = slot.queue.shift();
     slot.busy = true;
     slot.w.postMessage(t.msg, t.transfer);
@@ -335,10 +342,21 @@ export class Engine {
       const ev100 = Math.log2((Nf * Nf) / need0) - Math.log2(body.baseISO / 100);
       need *= 2 ** (-1.5 * Math.min(1, Math.max(0, (7 - ev100) / 7)));
       need = Math.max(need, need0 / 4);
+      // program line, as cameras of each class run it: hold a hand-holdable shutter speed and raise ISO first; only
+      // past a class-typical ISO slow the shutter down to the stabilised limit; then go to the top ISO; then longer.
+      // Cinema cameras hold a 180° shutter (1/48 s at 24 fps) and ride the ISO.
+      const base = body.baseISO, kl = body.klass;
       const tMax = ex.tMax || Math.min(1 / 10, 2 / eq35);
-      t = Math.min(need, tMax);
-      iso = Math.min(isoMax, Math.max(body.baseISO, (body.baseISO * need) / t));
-      if (iso >= isoMax) t = Math.min(30, (need * body.baseISO) / isoMax);
+      const cine = kl === 'cinema';
+      const tPref = cine ? 1 / 48 : Math.min(tMax, 1 / Math.max(50, 2 * eq35));
+      const isoPref = Math.min(isoMax, { phone: 800, udc: 800, compact: 1600, dslr: 3200, mirrorless: 6400, medium: 3200, cinema: isoMax }[kl] || 1600);
+      t = Math.min(need, tPref);
+      iso = Math.min(isoPref, Math.max(base, (base * need) / t));
+      if ((base * need) / t > isoPref * 1.0001) {
+        t = Math.min(cine ? 1 / 24 : tMax, (need * base) / isoPref);
+        iso = Math.min(isoMax, Math.max(base, (base * need) / t));
+        if ((base * need) / t > isoMax * 1.0001) t = Math.min(30, (need * base) / isoMax);
+      }
       t = Math.max(1 / 32000, t);
       if (ex.mode === 'shutter') { t = ex.shutter; iso = Math.min(isoMax, Math.max(body.baseISO, (body.baseISO * need) / t)); }
       if (ex.mode === 'iso') { iso = ex.iso; t = Math.min(30, Math.max(1 / 32000, (need * body.baseISO) / iso)); }
@@ -654,7 +672,8 @@ export class Engine {
       if (gen !== this.gen) throw new Error('cancelled');
     }
     const gEs = smoothGather(gP, gE, gOK, gw, gh, Q.gatherSmooth || 2);
-    const nChunks = this.pool.size * 3, chunk = Math.ceil((tj1 - tj0) / nChunks);
+    // many small row bands, stolen by whichever worker is free (mirror / glass regions cost far more than walls)
+    const nChunks = this.pool.size * 8, chunk = Math.ceil((tj1 - tj0) / nChunks);
     const tjob = {
       gather: { gi0, gj0, gw, gh, gP, gE: gEs, gOK },
       grid: { N: G.N, q: G.q, x0: G.x0, y0: G.y0, k }, cols: [ti0, ti1], cam: pose, SS: Q.SS, W, bins: { uMin: uLo, du, n: nB },
@@ -664,7 +683,7 @@ export class Engine {
     const traces = [];
     for (let a = tj0, n = 0; a < tj1; a += chunk, n++) {
       const rows = [a, Math.min(tj1, a + chunk)];
-      traces.push(this.pool.run('trace', { job: { ...tjob, rows } }, { worker: n % this.pool.size, gen }).then((r) => { done++; onProgress(`Ray tracing the scene (${Math.round((100 * done) / traces.length)}%)`, 0.05 + 0.45 * (done / traces.length)); return r; }));
+      traces.push(this.pool.run('trace', { job: { ...tjob, rows } }, { worker: n % this.pool.size, gen, steal: true }).then((r) => { done++; onProgress(`Ray tracing the scene (${Math.round((100 * done) / traces.length)}%)`, 0.05 + 0.45 * (done / traces.length)); return r; }));
     }
     // ghosts from lights / sun / bright regions run alongside
     const ghostP = this._runGhosts(cfg, cam, G, Q, job, sources, gen);
@@ -858,7 +877,7 @@ export class Engine {
           channels: job.channels, trans: cam.trans, grid: { q: G.q, x0: G.ox0, y0: G.oy0, frame: [0, G.ow, 0, G.oh] },
           ghost: { sensorR: cam.body.sensorR ?? 0.03, grid: Q.ghostGrid, maxPairs: 80 },
         };
-        ghostP.push(this.pool.run('ghosts', { job: gjob, sources: sub }, { worker: (w + 1) % this.pool.size, gen }));
+        ghostP.push(this.pool.run('ghosts', { job: gjob, sources: sub }, { worker: (w + 1) % this.pool.size, gen, steal: true }));
       }
     }
     // the rest of the scene: coarse ghost grid, upsampled below
@@ -876,7 +895,7 @@ export class Engine {
           // ghosts fainter than ~3e-5 of the clip level are invisible even when dozens of them overlap
           ghost: { sensorR: cam.body.sensorR ?? 0.03, grid: 8, maxPairs: 48, minRate: (sources.thr || 0) * 3e-5 * F * F },
         };
-        ghostP.push(this.pool.run('ghosts', { job: gjob, sources: sub }, { worker: w % this.pool.size, gen }).then((r) => ({ ...r, coarse: F, list: [] })));
+        ghostP.push(this.pool.run('ghosts', { job: gjob, sources: sub }, { worker: w % this.pool.size, gen, steal: true }).then((r) => ({ ...r, coarse: F, list: [] })));
       }
     }
     return Promise.all(ghostP).then((gres) => {

@@ -487,7 +487,7 @@ function shadowT(ox, oy, oz, dx, dy, dz, tmax, skipObj, Tout) {
 }
 
 // shading context (per sub-sample), set by the caller
-const CTX = { rowFactor: null, row: 0, nShadow: 8, nRect: 2, jit: [0.5, 0.5], seed: 0, gather: null, quality: 1, thru: 0 };
+const CTX = { curW: 1, rrc: 0, rr: false, rowFactor: null, row: 0, nShadow: 8, nRect: 2, jit: [0.5, 0.5], seed: 0, gather: null, quality: 1, thru: 0 };
 const LCAND = []; // light ranking scratch
 
 /** Direct illumination (diffuse, ρ/π·E) and GGX coat highlights at the current hit, added to out (radiance bins). */
@@ -502,9 +502,12 @@ function directLight(px, py, pz, nx, ny, nz, vx, vy, vz, refl, coat, rough, out,
     if (est <= 0) continue;
     LCAND.push([est, i]);
   }
-  if (LCAND.length > CTX.nShadow) LCAND.sort((a, b) => b[0] - a[0]);
+  // faint paths (seen after weak reflections, rough-reflection samples) get fewer exact shadow rays: the brightest
+  // lights are still tested individually, the rest share one visibility test
+  const nSh = CTX.curW < 0.03 ? 1 : CTX.curW < 0.25 ? Math.min(3, CTX.nShadow) : CTX.nShadow;
+  if (LCAND.length > nSh) LCAND.sort((a, b) => b[0] - a[0]);
   const Ls = take();
-  const nS = Math.min(CTX.nShadow, LCAND.length);
+  const nS = Math.min(nSh, LCAND.length);
   let restVis = 1;
   for (let k = 0; k < LCAND.length; k++) {
     const l = lights[LCAND[k][1]];
@@ -544,7 +547,7 @@ function directLight(px, py, pz, nx, ny, nz, vx, vy, vz, refl, coat, rough, out,
       if (coat && rough >= 0.04) ks = ggxSpec(nx, ny, nz, vx, vy, vz, wx, wy, wz, Math.min(1, rough + 0.5 * Math.sqrt(sinA2)), coat) * omega * cosN * pf;
       for (let m = 0; m < M; m++) Ls[m] += l.L[m] * (kd * refl[m] + ks);
     } else if (l.type === 'rect') {
-      const nR = CTX.nRect;
+      const nR = CTX.curW < 0.25 ? 1 : CTX.nRect;
       let acc = 0, accS = 0;
       for (let s = 0; s < nR; s++) {
         const u = ((CTX.jit[0] + (s + 0.5) / nR + 0.37 * k) % 1) * 2 - 1, v = ((CTX.jit[1] + ((s * 0.618) % 1) + 0.21 * k) % 1) * 2 - 1;
@@ -752,6 +755,7 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
     const refl = take();
     for (let k = 0; k < M; k++) refl[k] = ALB[k] * (1 - Fc);
     const Ld = take();
+    CTX.curW = maxOf(wS);
     directLight(px, py, pz, nx, ny, nz, vx, vy, vz, refl, coat, rough, Ld, true, ob.idx);
     // indirect diffuse
     if (CTX.gather) CTX.gather(px, py, pz, nx, ny, nz, refl, Ld, depth, kind);
@@ -764,7 +768,7 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
         const dn = dx * nx + dy * ny + dz * nz;
         const rx = dx - 2 * dn * nx, ry = dy - 2 * dn * ny, rz = dz - 2 * dn * nz;
         for (let k = 0; k < M; k++) rw[k] = wS[k] * Fc;
-        traceRay(px + nx * EPS, py + ny * EPS, pz + nz * EPS, rx, ry, rz, propagateAux(aux, px, py, pz, nx, ny, nz, 'refl'), rw, L2, 0, depth + 1, kind);
+        if (roulette(rw)) traceRay(px + nx * EPS, py + ny * EPS, pz + nz * EPS, rx, ry, rz, propagateAux(aux, px, py, pz, nx, ny, nz, 'refl'), rw, L2, 0, depth + 1, kind);
       } else if (depth === 0 || kind === 0) {
         const nR = CTX.nRough || 2;
         for (let s2 = 0; s2 < nR; s2++) {
@@ -772,7 +776,7 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
           const [rx, ry, rz, wgt] = sampleGGXRefl(nx, ny, nz, vx, vy, vz, rough, u1, u2, m.kind === 'display' ? m.coverIor || 1.5 : coat);
           if (rx * nx + ry * ny + rz * nz <= 0 || wgt <= 0) continue;
           for (let k = 0; k < M; k++) rw[k] = (wS[k] * wgt) / nR;
-          traceRay(px + nx * EPS, py + ny * EPS, pz + nz * EPS, rx, ry, rz, null, rw, L2, 0, depth + 1, 1);
+          if (roulette(rw)) traceRay(px + nx * EPS, py + ny * EPS, pz + nz * EPS, rx, ry, rz, null, rw, L2, 0, depth + 1, 1);
         }
       }
       sp--;
@@ -787,7 +791,7 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
       if (rough < 0.04) {
         const dn = dx * nx + dy * ny + dz * nz;
         const rx = dx - 2 * dn * nx, ry = dy - 2 * dn * ny, rz = dz - 2 * dn * nz;
-        traceRay(px + nx * EPS, py + ny * EPS, pz + nz * EPS, rx, ry, rz, propagateAux(aux, px, py, pz, nx, ny, nz, 'refl'), rw, L2, 0, depth + 1, kind);
+        if (roulette(rw)) traceRay(px + nx * EPS, py + ny * EPS, pz + nz * EPS, rx, ry, rz, propagateAux(aux, px, py, pz, nx, ny, nz, 'refl'), rw, L2, 0, depth + 1, kind);
       } else {
         const nR = depth === 0 ? CTX.nRough || 2 : 1;
         const rw2 = take();
@@ -796,12 +800,12 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
           const [rx, ry, rz, wgt] = sampleGGXRefl(nx, ny, nz, vx, vy, vz, rough, u1, u2, 0);
           if (rx * nx + ry * ny + rz * nz <= 0 || wgt <= 0) continue;
           for (let k = 0; k < M; k++) rw2[k] = (rw[k] * wgt) / nR;
-          traceRay(px + nx * EPS, py + ny * EPS, pz + nz * EPS, rx, ry, rz, null, rw2, L2, 0, depth + 1, 1);
+          if (roulette(rw2)) traceRay(px + nx * EPS, py + ny * EPS, pz + nz * EPS, rx, ry, rz, null, rw2, L2, 0, depth + 1, 1);
         }
         sp--;
       }
       // highlights from lights for rough metals
-      if (rough >= 0.04) { const Ld = take(); directLight(px, py, pz, nx, ny, nz, vx, vy, vz, ZERO, 1e6, rough, Ld, true, ob.idx); for (let k = 0; k < M; k++) Lsurf[k] += Ld[k] * wS[k] * m.metalR[k]; sp--; }
+      if (rough >= 0.04) { const Ld = take(); CTX.curW = maxOf(wS); directLight(px, py, pz, nx, ny, nz, vx, vy, vz, ZERO, 1e6, rough, Ld, true, ob.idx); for (let k = 0; k < M; k++) Lsurf[k] += Ld[k] * wS[k] * m.metalR[k]; sp--; }
       sp--;
     }
   } else if (m.kind === 'glass') {
@@ -821,7 +825,7 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
       // absorption over the travelled distance inside the glass
       for (let q = 0; q < M; q++) rw[q] = wS[q] * R;
       const rx = dx + 2 * cosI * gnx, ry = dy + 2 * cosI * gny, rz = dz + 2 * cosI * gnz;
-      if (R > 1e-4 && maxOf(rw) > CTX.minW) traceRay(px + gnx * EPS, py + gny * EPS, pz + gnz * EPS, rx, ry, rz, propagateAux(aux, px, py, pz, gnx, gny, gnz, 'refl'), rw, L2, 0, depth + 1, kind);
+      if (R > 1e-4 && maxOf(rw) > CTX.minW && roulette(rw)) traceRay(px + gnx * EPS, py + gny * EPS, pz + gnz * EPS, rx, ry, rz, propagateAux(aux, px, py, pz, gnx, gny, gnz, 'refl'), rw, L2, 0, depth + 1, kind);
       if (k >= 0 && R < 1) {
         const f = eta * cosI - Math.sqrt(k);
         const tx = eta * dx + f * gnx, ty = eta * dy + f * gny, tz = eta * dz + f * gnz;
@@ -829,7 +833,7 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
         // absorption: estimate path inside by tracing to the exit (applied when leaving)
         if (!entering && m.absorb) for (let q = 0; q < M; q++) rw[q] *= Math.pow(m.absorb[q], t);
         // CTX.thru counts pure transmissions on the current camera path (screen-space indirect stays valid behind thin glass)
-        if (maxOf(rw) > CTX.minW) { CTX.thru++; traceRay(px - gnx * EPS, py - gny * EPS, pz - gnz * EPS, tx, ty, tz, propagateAux(aux, px, py, pz, gnx, gny, gnz, 'refr', eta), rw, L2, 0, depth + 1, kind); CTX.thru--; }
+        if (maxOf(rw) > CTX.minW && roulette(rw)) { CTX.thru++; traceRay(px - gnx * EPS, py - gny * EPS, pz - gnz * EPS, tx, ty, tz, propagateAux(aux, px, py, pz, gnx, gny, gnz, 'refr', eta), rw, L2, 0, depth + 1, kind); CTX.thru--; }
       }
       sp--;
     }
@@ -848,6 +852,22 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
     if (best >= 0) REC_A[best] += cwS;
   }
 }
+/**
+ * Russian roulette for faint branches (weak reflections of reflections…): below a throughput of 0.03 a branch
+ * survives with probability w/0.03 and carries 0.03/w more weight, so the expected image is unchanged while the
+ * number of traced branches stays bounded. Scales rw in place; returns whether to trace it.
+ */
+function roulette(rw) {
+  const w = maxOf(rw);
+  if (w >= RR_W || !CTX.rr) return w > CTX.minW;
+  if (w <= 0) return false;
+  const u = rnd(hash32(CTX.rrc++ * 0x9e3779b1 + ((CTX.jit[0] * 4294967296) | 0)));
+  if (u * RR_W >= w) return false;
+  const g = RR_W / w;
+  for (let k = 0; k < M; k++) rw[k] *= g;
+  return true;
+}
+const RR_W = 0.03;
 const ZERO = new Float64Array(M);
 function maxOf(a) { let m = 0; for (let k = 0; k < a.length; k++) if (a[k] > m) m = a[k]; return m; }
 function fresnelInside(cosI, n) {
@@ -888,8 +908,8 @@ function gatherAt(px, py, pz, nx, ny, nz, nRays, bounces, seed, out) {
   const bx = ny * tz - nz * ty, by = nz * tx - nx * tz, bz = nx * ty - ny * tx;
   const n1 = Math.max(1, Math.round(Math.sqrt(nRays))), n2 = Math.ceil(nRays / n1);
   const thr = take(), Lr = take(), tmp = take();
-  const savedJ = CTX.jit, savedRF = CTX.rowFactor;
-  CTX.rowFactor = null;
+  const savedJ = CTX.jit, savedRF = CTX.rowFactor, savedW = CTX.curW;
+  CTX.rowFactor = null; CTX.curW = 1;
   let cnt = 0;
   for (let a = 0; a < n1; a++) for (let b = 0; b < n2; b++) {
     const h = hash32(seed * 9781 + a * 131 + b * 7);
@@ -940,7 +960,7 @@ function gatherAt(px, py, pz, nx, ny, nz, nRays, bounces, seed, out) {
       if (maxOf(thr) < 0.01) break;
     }
   }
-  CTX.jit = savedJ; CTX.rowFactor = savedRF;
+  CTX.jit = savedJ; CTX.rowFactor = savedRF; CTX.curW = savedW;
   for (let k = 0; k < M; k++) out[k] /= cnt;
   sp -= 3;
   return out;
@@ -997,7 +1017,7 @@ export function traceBlock(job, rowFactorFn) {
   const SS = job.SS || 2;
   const W = job.W, CB = W.length;
   const nB = job.bins.n;
-  CTX.rowFactor = rowFactorFn; CTX.nShadow = job.nShadow || 8; CTX.nRect = job.nRect || 2; CTX.maxDepth = job.maxDepth || 6; CTX.minW = 1e-4; CTX.nRough = job.nRough || 2;
+  CTX.rowFactor = rowFactorFn; CTX.nShadow = job.nShadow || 8; CTX.nRect = job.nRect || 2; CTX.maxDepth = job.maxDepth || 6; CTX.minW = 1e-4; CTX.nRough = job.nRough || 2; CTX.rr = true; CTX.curW = 1;
   // ---- gather grid (screen space): precomputed for the whole frame by gatherGrid() tasks and smoothed on the main thread
   const G = job.gatherStep || 8;
   const ray = (fx, fy, out) => {
@@ -1067,7 +1087,11 @@ export function traceBlock(job, rowFactorFn) {
     // fallback / secondary: world cache keyed by a distance-scaled cell
     const dist = Math.hypot(px - B.o[0], py - B.o[1], pz - B.o[2]);
     const cs = Math.pow(2, Math.ceil(Math.log2(Math.max(4, dist * 0.02))));
-    const ci = Math.floor(px / cs), cj = Math.floor(py / cs), ck = Math.floor(pz / cs);
+    // jittered lookup: each sample reads a cell within ±½ cell of the hit, so the sub-pixel samples blend
+    // neighbouring cells (a smooth result) instead of showing the cache grid as blocks
+    const hj = hash32(CTX.rrc++ * 0x85ebca6b + curI * 73856093 + curJ * 19349663);
+    const jx = (rnd(hj) - 0.5) * cs, jy = (rnd(hj ^ 0x68e31da4) - 0.5) * cs, jz = (rnd(hj ^ 0xb5297a4d) - 0.5) * cs;
+    const ci = Math.floor((px + jx) / cs), cj = Math.floor((py + jy) / cs), ck = Math.floor((pz + jz) / cs);
     const key = (Math.log2(cs) | 0) * 1e15 + (((ci * 73856093) ^ (cj * 19349663) ^ (ck * 83492791)) >>> 0) * 32 + (Math.round(nx * 1.5) + 2) * 9 + (Math.round(ny * 1.5) + 2) * 3 + (Math.round(nz * 1.5) + 2);
     let e = wcache.get(key);
     if (!e) {
@@ -1274,7 +1298,7 @@ export function gatherGrid(job) {
   const [gi0, gi1] = job.gcols, [gj0, gj1] = job.grows;
   const gw = gi1 - gi0, gh = gj1 - gj0;
   const gP = new Float64Array(gw * gh * 7), gE = new Float64Array(gw * gh * M), gOK = new Uint8Array(gw * gh);
-  CTX.rowFactor = null; CTX.nShadow = job.nShadow || 8; CTX.nRect = job.nRect || 2; CTX.maxDepth = 2; CTX.minW = 1e-3; CTX.nRough = 1;
+  CTX.rowFactor = null; CTX.nShadow = job.nShadow || 8; CTX.nRect = job.nRect || 2; CTX.maxDepth = 2; CTX.minW = 1e-3; CTX.nRough = 1; CTX.rr = false; CTX.curW = 1;
   const Eg = new Float64Array(M);
   for (let gj = 0; gj < gh; gj++) for (let gi = 0; gi < gw; gi++) {
     const pi = (gi0 + gi) * G + G / 2, pj = (gj0 + gj) * G + G / 2;
@@ -1305,7 +1329,7 @@ export function traceMeter(job, rowFactorFn) {
   const { N, q, x0, y0, k } = job.grid;
   const [j0, j1] = job.rows, [i0, i1] = job.cols;
   const B = camBasis(job.cam);
-  CTX.rowFactor = rowFactorFn; CTX.nShadow = 4; CTX.nRect = 1; CTX.maxDepth = 4; CTX.minW = 1e-3; CTX.nRough = 1;
+  CTX.rowFactor = rowFactorFn; CTX.nShadow = 4; CTX.nRect = 1; CTX.maxDepth = 4; CTX.minW = 1e-3; CTX.nRough = 1; CTX.rr = false; CTX.curW = 1;
   const w = i1 - i0, h = j1 - j0;
   const Y = new Float32Array(w * h), X = new Float32Array(w * h), Z = new Float32Array(w * h), rate = new Float32Array(w * h), depth = new Float32Array(w * h);
   const spec = new Float32Array(w * h * M), isLight = new Uint8Array(w * h);
