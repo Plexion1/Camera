@@ -77,7 +77,7 @@ function car(S, x, z, color, dir = 1, opts = {}) {
   S.box([x, 1385, z - 150 * dir], [1500, 40, 2100], paint);
   for (const sx of [-1, 1]) for (const sz of [-1, 1]) S.cyl([x + sx * 860, 330, z + sz * 1400], 330, 220, tyre, [90, 0, 0]);
   // lamps: front at z - 2205*dir (car points toward -Z when dir = 1)
-  if (opts.headlights) for (const sx of [-1, 1]) S.lamp([x + sx * 640, 680, z - 2215 * dir], 55, { candela: 22000, spd: 'LED5000', prof: { dir: [0, -0.04, -dir], inner: 9, outer: 32, back: 0.003 } });
+  if (opts.headlights) for (const sx of [-1, 1]) S.lamp([x + sx * 640, 680, z - 2215 * dir], 55, { candela: 22000, spd: 'LED5000', prof: { dir: [0, -0.04, -dir], inner: 9, outer: 32, back: 0.003, cut: { deg: -0.6, soft: 0.6, leak: 0.025 } } });
   if (opts.taillights) for (const sx of [-1, 1]) S.lamp([x + sx * 700, 760, z + 2215 * dir], 40, { candela: 80, spd: 'REDLED', prof: { dir: [0, 0, dir], inner: 30, outer: 70, back: 0.05 } });
 }
 
@@ -176,7 +176,7 @@ export const MORE_SCENES = {
       S.view('Oncoming headlights', [-1300, 1400, 22000], 0, 0);
       S.view('Neon sign', [2500, 1700, 25000], ...lookAt([2500, 1700, 25000], [6900, 4300, 31000]));
       S.view('Wet road reflections', [0, 1100, 4000], 2, -4);
-      S.notes.push('Lamps are rated in candela (sodium ≈ 4500 cd, headlights ≈ 22 000 cd): the camera has to cope with a 10 000 000 : 1 range between the lamps and the dark sidewalk.');
+      S.notes.push('Lamps are rated in candela (sodium ≈ 4500 cd; low-beam headlights ≈ 22 000 cd on the road but only ≈ 550 cd above their cut-off, toward oncoming eyes and cameras): the camera has to cope with a 10 000 000 : 1 range between the lamps and the dark sidewalk.');
       return S.build();
     },
   },

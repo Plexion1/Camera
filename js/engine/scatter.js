@@ -28,8 +28,45 @@ function besselJ0(x) {
   return (f0 * Math.cos(t0)) / Math.sqrt(ax);
 }
 
-/** Normalised OTF of a truncated Lorentzian halo p(r) = 1/(a² + r²), 0 ≤ r ≤ R, at spatial frequency rho (cyc/mm) */
+/** K0 (A&S 9.8.5 / 9.8.6) */
+function besselK0(x) {
+  if (x <= 2) {
+    const y = (x * x) / 4, t = (x / 3.75) ** 2;
+    const i0 = 1 + t * (3.5156229 + t * (3.0899424 + t * (1.2067492 + t * (0.2659732 + t * (0.0360768 + t * 0.0045813)))));
+    return -Math.log(x / 2) * i0 - 0.57721566 + y * (0.4227842 + y * (0.23069756 + y * (0.0348859 + y * (0.00262698 + y * (0.0001075 + y * 0.0000074)))));
+  }
+  const y = 2 / x;
+  return (Math.exp(-x) / Math.sqrt(x)) * (1.25331414 + y * (-0.07832358 + y * (0.02189568 + y * (-0.01062446 + y * (0.00587872 + y * (-0.0025154 + y * 0.00053208))))));
+}
+/** ∫ₓ^∞ J0(t)/t dt = −γ − ln(x/2) + ∫₀ˣ (1 − J0(t))/t dt (series), with its asymptotic form for large x */
+function j0TailOverT(x) {
+  if (x < 14) {
+    const h = (x * x) / 4;
+    let term = 1, s = 0;
+    for (let k = 1; k < 80; k++) {
+      term *= -h / (k * k); // (−1)^k (x/2)^{2k} / (k!)²
+      const add = -term / (2 * k);
+      s += add;
+      if (Math.abs(add) < 1e-15 * Math.max(1, Math.abs(s))) break;
+    }
+    return -0.5772156649 - Math.log(x / 2) + s;
+  }
+  const ph = x - Math.PI / 4;
+  return Math.sqrt(2 / Math.PI) * (-Math.sin(ph) / x ** 1.5 + (1.625 * Math.cos(ph)) / x ** 2.5);
+}
+
+/** Normalised OTF of a truncated Lorentzian halo p(r) = 1/(a² + r²), 0 ≤ r ≤ R, at spatial frequency rho (cyc/mm).
+ *  ∫₀^R J0(kr) r/(a²+r²) dr = K0(ka) − ∫_R^∞ J0(kr) r/(a²+r²) dr ≈ K0(ka) − ∫_{kR}^∞ J0(t)/t dt  (R ≫ a) */
 function haloOTF(a, R, rho) {
+  if (rho <= 0) return 1;
+  if (R < 8 * a) return haloOTFNumeric(a, R, rho);
+  const k = 2 * Math.PI * rho;
+  const norm = 0.5 * Math.log(1 + (R * R) / (a * a));
+  const ka = k * a;
+  const s = (ka > 700 ? 0 : besselK0(ka)) - j0TailOverT(k * R);
+  return Math.max(-0.2, Math.min(1, s / norm));
+}
+function haloOTFNumeric(a, R, rho) {
   if (rho <= 0) return 1;
   const k = 2 * Math.PI * rho;
   // integrate ∫ p(r) J0(kr) r dr on a grid that is logarithmic near the core and fine enough for the oscillations
@@ -52,6 +89,7 @@ function haloOTF(a, R, rho) {
  * Returns { eta550, tab: Float32Array (OTF factor on a log-ρ grid), lr0, dlr, parts: [{surface, tis, dust, spreadMM}] }
  * so that G(ρ, λ) = 1 − η(λ) + η(λ)·H(ρ) with η(λ) = eta550 · (550/λ)² (roughness scatter ∝ λ⁻²).
  */
+export { haloOTF, haloOTFNumeric, j0TailOverT };
 export function lensScatter(L, spec, sensorHalfDiag) {
   const nI = mediaIndices(L, 550);
   const parts = [];

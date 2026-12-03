@@ -5,6 +5,7 @@ import { diffractionPattern, accumulateDiffraction, rasterSpot, axialSpots, spot
 import { edgeHistogram, spikeTemplate } from './farfield.js';
 import { LAMBDA, NL, ILLUMINANTS } from './spectra.js';
 import { makeIris } from './aperture.js';
+import { haloAt } from './scatter.js';
 
 const cache = { diff: new Map(), dk: new Map(), spots: new Map(), edges: new Map(), spikes: new Map() };
 function lru(map, key, make, max = 6) {
@@ -131,16 +132,23 @@ function getFG(job, c, d, spots) {
   return { spec: rfft2(out, N), psf: job.wantPSF ? out : null };
 }
 
-/** Multiply a half spectrum by the veiling-glare OTF */
+/** Glare fraction for channel c: surface scatter ∝ λ⁻² (at the channel's mean wavelength) */
+function glareEta(job, c) {
+  const S = job.channels[c].S;
+  let s = 0, sl = 0;
+  for (let i = 0; i < S.length; i++) { s += S[i]; sl += S[i] * LAMBDA[i]; }
+  const lc = s > 0 ? sl / s : 550;
+  return (job.glare.eta || 0) * (550 / lc) ** 2;
+}
+/** Multiply a half spectrum by the veiling-glare OTF: (1 − η) + η·H(ρ), H = the lens's scatter halo */
 function applyGlare(spec, job, eta) {
-  if (eta <= 0) return;
+  if (eta <= 0 || !job.glare.tab) return;
   const N = job.grid.N, W = N / 2 + 1, q = job.grid.q;
-  const r0 = job.glare.r0;
   for (let y = 0; y < N; y++) {
     const fy = (y <= N / 2 ? y : y - N) / (N * q);
     for (let x = 0; x < W; x++) {
       const fx = x / (N * q);
-      const g = glareOTF(eta, r0, Math.hypot(fx, fy));
+      const g = 1 - eta + eta * haloAt(job.glare, Math.hypot(fx, fy));
       const k = y * W + x;
       spec.re[k] *= g; spec.im[k] *= g;
     }
@@ -179,7 +187,7 @@ export function imageLayer(job, li, chans, withAlpha) {
     }
     mulInPlace(Z, FG.spec);
     // veiling glare: base lens/coating glare + far-field scatter from dirt / panel outside the PSF window
-    const eta = Math.min(0.6, job.glare.eta + (totW ? scatterW / totW : 0) * 0.9);
+    const eta = Math.min(0.6, glareEta(job, c) + (totW ? scatterW / totW : 0) * 0.9);
     applyGlare(Z, job, eta);
     res.stats[c] = { eta };
     res.imgs[c] = crop(irfft2(Z, N), job);
@@ -309,7 +317,7 @@ export function imageBin(job, c, withAlpha) {
     mulAcc(Z, A, FG.spec);
     scatterW += FD.scatterFrac * any; totW += any;
   }
-  const eta = Math.min(0.6, job.glare.eta + (totW ? scatterW / totW : 0) * 0.9);
+  const eta = Math.min(0.6, glareEta(job, c) + (totW ? scatterW / totW : 0) * 0.9);
   applyGlare(Z, job, eta);
   const res = { img: crop(irfft2(Z, N), job), alpha: null, eta };
   if (withAlpha) {

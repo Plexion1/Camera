@@ -33,17 +33,32 @@ function buildNight(p, ctx) {
   }));
   const roadC = sb.reflect(lamp, 15, ':road');
   sb.add(12000, imageCard(road, 0, -1500 - 12000 * 0.06, 12000 * 2.6, roadC, { H: 12000 * 0.14 }));
+  // the near road below that, down past the bottom of the frame (14°–35° below the horizon at 5 m)
+  const near = cached('roadNear', () => draw(512, 256, (g, w, h) => {
+    g.fillStyle = '#2a2a2c'; g.fillRect(0, 0, w, h);
+    const rr = ((s) => () => ((s = (s * 16807) % 2147483647) / 2147483647))(7);
+    for (let k = 0; k < 2500; k++) { const v = 30 + rr() * 26; g.fillStyle = `rgb(${v},${v},${v + 1})`; g.fillRect(rr() * w, rr() * h, 2, 2); }
+    // the lane dash, foreshortened: narrow at the top, wider toward the camera
+    g.fillStyle = '#c8c8c0'; g.beginPath(); g.moveTo(w / 2 - 2, 0); g.lineTo(w / 2 + 2, 0); g.lineTo(w / 2 + 5, h * 0.22); g.lineTo(w / 2 - 5, h * 0.22); g.fill();
+    g.fillStyle = '#4a4a4a'; g.beginPath(); g.moveTo(0, h * 0.25); g.lineTo(w * 0.08, 0); g.lineTo(0, 0); g.fill();
+  }));
+  sb.add(5000, imageCard(near, 0, -5000 * (Math.tan(0.244) + Math.tan(0.611)) / 2, 5000 * 2.8, roadC, { H: 5000 * (Math.tan(0.611) - Math.tan(0.244)) }));
   // street lamps on both sides
   const lc = sb.emitter(lamp, lamp, 1);
-  const Llamp = lamp === 'HPS' ? 1.2e5 : lamp === 'MERCURY' ? 8e4 : 4e5;
+  // luminaire luminance toward a pedestrian camera: a cobra-head / LED head seen ~65–75° off nadir sends
+  // ~2–3 kcd our way, spread over its ~0.08 m² optic → 25–40 kcd/m² (bare LED dies inside are brighter, but the
+  // refractor averages them)
+  const Llamp = lamp === 'HPS' ? 3.0e4 : lamp === 'MERCURY' ? 2.5e4 : 4.0e4;
   for (const [d, side] of [[9000, 1], [16000, -1], [24000, 1], [34000, -1], [48000, 1], [70000, -1], [100000, 1]]) {
     sb.add(d, { type: 'lights', list: [{ X: side * 5500, Y: 4200, r: 160, comp: lc, L: Llamp, flicker: fl, opaque: true }] });
   }
   // traffic light, car head/tail lights, neon sign
   const red = sb.emitter('REDLED', 'REDLED', 1), grn = sb.emitter('GREENLED', 'GREENLED', 1), car = sb.emitter('LED5000', 'LED5000', 1);
-  sb.add(26000, { type: 'lights', list: [{ X: -3800, Y: 2200, r: 100, comp: p.signal === 'green' ? grn : red, L: 2e4, opaque: true }] });
-  sb.add(30000, { type: 'lights', list: [{ X: -2300, Y: -800, r: 80, comp: car, L: 3e6, opaque: true }, { X: -900, Y: -800, r: 80, comp: car, L: 3e6, opaque: true }] });
-  sb.add(45000, { type: 'lights', list: [{ X: 1400, Y: -700, r: 70, comp: red, L: 5e3, flicker: p.flicker ? { hz: 200, duty: 0.3 } : null, opaque: true }, { X: 2900, Y: -700, r: 70, comp: red, L: 5e3, flicker: p.flicker ? { hz: 200, duty: 0.3 } : null, opaque: true }] });
+  // 200 mm LED signal ≈ 300 cd on axis; low-beam headlights seen from above their cut-off ≈ 600 cd (ECE R112 zone III
+  // limit 625 cd); tail lamps ≈ 12 cd
+  sb.add(26000, { type: 'lights', list: [{ X: -3800, Y: 2200, r: 100, comp: p.signal === 'green' ? grn : red, L: 1e4, opaque: true }] });
+  sb.add(30000, { type: 'lights', list: [{ X: -2300, Y: -800, r: 80, comp: car, L: 3e4, opaque: true }, { X: -900, Y: -800, r: 80, comp: car, L: 3e4, opaque: true }] });
+  sb.add(45000, { type: 'lights', list: [{ X: 1400, Y: -700, r: 70, comp: red, L: 800, flicker: p.flicker ? { hz: 200, duty: 0.3 } : null, opaque: true }, { X: 2900, Y: -700, r: 70, comp: red, L: 800, flicker: p.flicker ? { hz: 200, duty: 0.3 } : null, opaque: true }] });
   const neonTex = cached('neon', () => draw(512, 160, (g, w, h) => {
     g.clearRect(0, 0, w, h); g.strokeStyle = '#ffffff'; g.lineWidth = 9; g.font = 'bold 110px sans-serif'; g.strokeText('OPEN', 40, 125);
   }));

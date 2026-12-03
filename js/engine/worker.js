@@ -88,13 +88,29 @@ function findSources(job0, met, thr) {
     if (y < thr) continue;
     const key = ((j / T) | 0) * 1000 + ((i / T) | 0);
     let t = tiles.get(key);
-    if (!t) { t = { w: 0, x: 0, y: 0, coef: new Float64Array(K) }; tiles.set(key, t); }
+    if (!t) { t = { key, w: 0, x: 0, y: 0, coef: new Float64Array(K) }; tiles.set(key, t); }
     t.w += y; t.x += y * (m.x0 + (i + 0.5) * m.q); t.y += y * (m.y0 - (j + 0.5) * m.q);
     for (let kk = 0; kk < K; kk++) t.coef[kk] += met.acc[kk][j * N + i];
   }
   const area = (m.q / m.mainQ) ** 2; // meter pixel area in main fine pixels
   const list = [...tiles.values()].sort((a, b) => b.w - a.w).slice(0, m.maxSources || 12);
-  return list.map((t) => ({ tanX: t.x / t.w / m.k, tanY: t.y / t.w / m.k, coef: Array.from(t.coef, (v) => v * area), w: t.w }));
+  // the rest of the scene as coarse extended "veil" sources (scene-dependent veiling glare through the ghost paths)
+  const used = new Set(list.map((t) => t.key));
+  const VT = Math.max(T, Math.ceil(N / 12));
+  const vt = new Map();
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const y = met.Yl[j * N + i];
+    if (!(y > 0)) continue;
+    if (y >= thr && used.has(((j / T) | 0) * 1000 + ((i / T) | 0))) continue;
+    const key = ((j / VT) | 0) * 1000 + ((i / VT) | 0);
+    let t = vt.get(key);
+    if (!t) { t = { w: 0, x: 0, y: 0, coef: new Float64Array(K), i0: i, i1: i, j0: j, j1: j }; vt.set(key, t); }
+    t.i0 = Math.min(t.i0, i); t.i1 = Math.max(t.i1, i); t.j0 = Math.min(t.j0, j); t.j1 = Math.max(t.j1, j);
+    t.w += y; t.x += y * (m.x0 + (i + 0.5) * m.q); t.y += y * (m.y0 - (j + 0.5) * m.q);
+    for (let kk = 0; kk < K; kk++) t.coef[kk] += met.acc[kk][j * N + i];
+  }
+  const veil = [...vt.values()].map((t) => ({ tanX: t.x / t.w / m.k, tanY: t.y / t.w / m.k, coef: Array.from(t.coef, (v) => v * area), w: t.w, kind: 'veil', ext: [((t.i1 - t.i0 + 1) * m.q) / m.k, ((t.j1 - t.j0 + 1) * m.q) / m.k] }));
+  return { list: list.map((t) => ({ tanX: t.x / t.w / m.k, tanY: t.y / t.w / m.k, coef: Array.from(t.coef, (v) => v * area), w: t.w })), veil };
 }
 
 self.onmessage = (e) => {

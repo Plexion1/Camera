@@ -65,6 +65,7 @@ export function computeGhosts(job, sources) {
   const pts = new Float64Array(2 * n1 * n1), ok = new Uint8Array(n1 * n1);
   const q = job.grid.q, x0 = job.grid.x0, y0 = job.grid.y0;
   const list = [];
+  const stats = { pairs: pairs.length, traced: 0, skipPre: 0, skipPost: 0, filled: 0 };
   for (const src of sources) {
     const obj = objectPoint(L, src.tanX, src.tanY, Infinity, p.epZ);
     const ch = findChief(L, obj, nIdx, p.epZ);
@@ -92,6 +93,10 @@ export function computeGhosts(job, sources) {
         amp[c] = s; any = Math.max(any, s);
       }
       if (any <= 0) continue;
+      // veil tiles: skip paths whose ghost stays below the visible level even if it were 4.5× minified
+      const minRate = src.kind === 'veil' ? job.ghost.minRate || 0 : 0;
+      if (minRate && src.ext && any / (0.05 * Math.max(1, ((p.efl * src.ext[0]) / q) * ((p.efl * src.ext[1]) / q))) < minRate) { stats.skipPre++; continue; }
+      stats.traced++;
       // trace the ghost ray grid
       let nok = 0;
       for (let j = 0; j <= g; j++) for (let i = 0; i <= g; i++) {
@@ -129,10 +134,14 @@ export function computeGhosts(job, sources) {
         const X = (-pts[2 * k] - x0) / q - i0, Y = (y0 + pts[2 * k + 1]) / q - j0;
         bx0 = Math.min(bx0, X); bx1 = Math.max(bx1, X); by0 = Math.min(by0, Y); by1 = Math.max(by1, Y);
       }
+      // …and those that, now that their size is known, spread too thin to matter
+      if (minRate && any / (Math.max(1, bwx + bx1 - bx0) * Math.max(1, bwy + by1 - by0)) < minRate) { stats.skipPost++; continue; }
+      stats.filled++;
       let tgt = imgs, ox = 0, oy = 0, tw = fw, th = fh;
       if (spread) {
-        ox = Math.floor(bx0 - bwx / 2 - 2); oy = Math.floor(by0 - bwy / 2 - 2);
-        tw = Math.ceil(bx1 + bwx / 2 + 3) - ox; th = Math.ceil(by1 + bwy / 2 + 3) - oy;
+        const mg = src.kind === 'veil' ? 1 : 0.5; // the triangle kernel reaches a full tile width out
+        ox = Math.floor(bx0 - bwx * mg - 2); oy = Math.floor(by0 - bwy * mg - 2);
+        tw = Math.ceil(bx1 + bwx * mg + 3) - ox; th = Math.ceil(by1 + bwy * mg + 3) - oy;
         if (tw * th > 8e6) { tw = fw; th = fh; ox = 0; oy = 0; }
         tgt = Array.from({ length: C }, () => new Float32Array(tw * th));
       }
@@ -152,6 +161,9 @@ export function computeGhosts(job, sources) {
       if (spread) {
         for (let c = 0; c < C; c++) {
           boxBlur(tgt[c], tw, th, Math.max(1, Math.round(bwx)), Math.max(1, Math.round(bwy)));
+          // veil tiles tile the frame: a second pass (triangle kernel) reconstructs the scene's ghost image linearly
+          // between tile centres instead of as a mosaic of tile-sized blocks
+          if (src.kind === 'veil') boxBlur(tgt[c], tw, th, Math.max(1, Math.round(bwx)), Math.max(1, Math.round(bwy)));
           const t = tgt[c], im = imgs[c];
           for (let y = Math.max(0, oy); y < Math.min(fh, oy + th); y++) {
             const ro = (y - oy) * tw - ox, wo = y * fw;
@@ -163,7 +175,7 @@ export function computeGhosts(job, sources) {
     }
   }
   list.sort((u, v) => v.strength - u.strength);
-  return { imgs, list: list.slice(0, 40) };
+  return { imgs, list: list.slice(0, 40), stats };
 }
 
 /** separable box blur (widths in pixels), energy-conserving inside the buffer */

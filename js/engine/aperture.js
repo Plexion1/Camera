@@ -122,27 +122,27 @@ export const UDC_PANELS = {
     name: 'Galaxy Z Fold 5 inner screen (UDC zone, estimated)',
     pitch: 70, // µm; UDC zone uses reduced pixel density
     pads: [[-12, -12, 13], [12, 12, 13], [12, -12, 9], [-12, 12, 9]], // [x, y, halfSize] diamonds (rotated squares)
-    wire: 3.5, wireAxes: 'xy', tOpen: 0.78, padShape: 'diamond', note: 'Samsung does not publish the UDC-zone pixel geometry; values are representative estimates.',
+    wire: 3.5, wireAxes: 'xy', padShape: 'diamond', stack: 'foldable', note: 'Samsung does not publish the UDC-zone pixel geometry; values are representative estimates.',
   },
   iphoneduo: {
     name: 'iPhone Duo inner screen (UDC patch, estimated)',
     pitch: 64,
     pads: [[-11, -11, 11.5], [11, 11, 11.5], [11, -11, 8], [-11, 11, 8]],
-    wire: 3, wireAxes: 'xy', tOpen: 0.8, padShape: 'round', wiggle: 0.35,
+    wire: 3, wireAxes: 'xy', padShape: 'round', wiggle: 0.35, stack: 'foldableCPI',
     note: 'Apple has not published the panel structure over the camera. Reported: a patch with fewer pixels; this geometry is an estimate.',
   },
   axon: {
     name: 'ZTE Axon 40 Ultra UDC zone (400 ppi, estimated)',
     pitch: 63.5,
     pads: [[-13, 0, 10], [13, 0, 10], [0, 13, 8], [0, -13, 8]],
-    wire: 2.5, wireAxes: 'x', tOpen: 0.8, padShape: 'round',
+    wire: 2.5, wireAxes: 'x', padShape: 'round', stack: 'bar',
     note: 'Estimated geometry for a 400 ppi under-display zone.',
   },
   fulldensity: {
     name: 'Ordinary OLED (no UDC zone, 460 ppi)',
     pitch: 55,
     pads: [[-12, -12, 16], [12, 12, 16], [12, -12, 12], [-12, 12, 12]],
-    wire: 5, wireAxes: 'xy', tOpen: 0.45, padShape: 'diamond',
+    wire: 5, wireAxes: 'xy', padShape: 'diamond', stack: 'foldable',
     note: 'A camera behind a normal-density panel (with TFTs everywhere) gets very little light.',
   },
 };
@@ -152,7 +152,7 @@ export function udcAmplitude(panel) {
   const P = panel.pitch;
   const pads = panel.pads;
   const w2 = (panel.wire || 0) / 2;
-  const t = Math.sqrt(panel.tOpen ?? 0.8);
+  const t = Math.sqrt(panel.tOpen ?? 1); // material losses of the open areas come from the panel's layer stack
   const wig = panel.wiggle || 0;
   const diamond = panel.padShape === 'diamond';
   return (x, y) => {

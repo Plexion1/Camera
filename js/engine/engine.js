@@ -139,6 +139,18 @@ function occlMask(An, w, h, r) {
   }
   return m;
 }
+/** Add a coarse image (per-coarse-pixel energy, F×F fine pixels each) into a fine one, bilinear, energy-preserving */
+function upsampleAdd(o, w, h, im, cw, ch, F, gain) {
+  const s = gain / (F * F);
+  for (let y = 0; y < h; y++) {
+    const fy = Math.min(ch - 1, Math.max(0, (y + 0.5) / F - 0.5)), y0 = Math.floor(fy), y1 = Math.min(ch - 1, y0 + 1), ty = fy - y0;
+    for (let x = 0; x < w; x++) {
+      const fx = Math.min(cw - 1, Math.max(0, (x + 0.5) / F - 0.5)), x0 = Math.floor(fx), x1 = Math.min(cw - 1, x0 + 1), tx = fx - x0;
+      const v = (im[y0 * cw + x0] * (1 - tx) + im[y0 * cw + x1] * tx) * (1 - ty) + (im[y1 * cw + x0] * (1 - tx) + im[y1 * cw + x1] * tx) * ty;
+      o[y * w + x] += v * s;
+    }
+  }
+}
 function sceneHasFlicker3d(scene) {
   return scene.lights.some((l) => l.flicker) || scene.materials.some((m) => m.flicker);
 }
@@ -311,7 +323,18 @@ export class Engine {
     const isoMax = body.isoMax || ({ phone: 6400, udc: 3200, compact: 6400, dslr: 25600, mirrorless: 51200, medium: 12800, cinema: 12800 }[body.klass] || 12800);
     if (ex.mode === 'manual') { t = ex.shutter; iso = ex.iso; }
     else {
-      const need = ((target * FW) / Math.max(Ym, 1e-30)) * 2 ** (ex.ev || 0);
+      let need = ((target * FW) / Math.max(Ym, 1e-30)) * 2 ** (ex.ev || 0);
+      // highlight protection, as evaluative metering does: keep the brightest ~3% of the frame (lamps excluded) out of
+      // clipping, but never pull the exposure down by more than 1.5 EV (multi-frame HDR protects highlights itself)
+      const pHi = met.pHi ?? met.p98 ?? 0;
+      const need0 = need;
+      if (!hdrM && pHi > 0) need = Math.max(Math.min(need, (0.9 * FW * 2 ** (ex.ev || 0)) / pHi), need / 2 ** 1.5);
+      // low-light target: like phone and camera AE, render dim scenes darker than mid-grey so night still looks like
+      // night (−0 EV at EV100 ≥ 7, −1.5 EV at EV100 ≤ 0); together with the highlight pull at most −2 EV
+      const Nf = cfg.camera.lens.fNumber || cam.info.N || 2;
+      const ev100 = Math.log2((Nf * Nf) / need0) - Math.log2(body.baseISO / 100);
+      need *= 2 ** (-1.5 * Math.min(1, Math.max(0, (7 - ev100) / 7)));
+      need = Math.max(need, need0 / 4);
       const tMax = ex.tMax || Math.min(1 / 10, 2 / eq35);
       t = Math.min(need, tMax);
       iso = Math.min(isoMax, Math.max(body.baseISO, (body.baseISO * need) / t));
@@ -358,21 +381,10 @@ export class Engine {
       }
       // ghosts in parallel (sources above ~80% of clipping)
       const thr = (0.8 * clipE) / t;
-      const sources = cam.pinhole ? [] : await this.pool.run('sources', { job: meterJob, key: meterKey, thr }, { worker: 0, gen });
-      const ghostP = [];
-      if (sources.length && cfg.ghosts !== false) {
-        const per = Math.ceil(sources.length / this.pool.size);
-        for (let w = 0; w < this.pool.size; w++) {
-          const sub = sources.slice(w * per, (w + 1) * per);
-          if (!sub.length) continue;
-          const gjob = {
-            sceneKey: scene.key, lensSpec: cam.spec, fNumber: cfg.camera.lens.fNumber, imageZ: cam.imageZ, pinhole: cam.pinhole, diff: cam.diff,
-            channels: job.channels, trans: cam.trans, grid: { q: G.q, x0: G.ox0, y0: G.oy0, frame: [0, G.ow, 0, G.oh] },
-            ghost: { sensorR: body.sensorR ?? 0.03, grid: Q.ghostGrid, maxPairs: 80 },
-          };
-          ghostP.push(this.pool.run('ghosts', { job: gjob, sources: sub }, { worker: (w + 1) % this.pool.size, gen }));
-        }
-      }
+      const sr = cam.pinhole ? { list: [], veil: [] } : await this.pool.run('sources', { job: meterJob, key: meterKey, thr }, { worker: 0, gen });
+      const sources = sr.list;
+      sources.veil = sr.veil; sources.thr = thr;
+      const ghostP = this._runGhosts(cfg, cam, G, Q, job, sources, gen, scene.key);
       const results = await Promise.all(tasks);
       if (gen !== this.gen) throw new Error('cancelled');
       // composite far -> near
@@ -388,13 +400,7 @@ export class Engine {
           else for (let k = 0; k < n; k++) o[k] = o[k] * (1 - Math.min(1, Math.max(0, a[k]))) + img[k];
         }
       }
-      const gres = await Promise.all(ghostP);
-      let ghosts = null, ghostList = [];
-      if (gres.length) {
-        ghosts = Array.from({ length: C }, () => new Float32Array(G.ow * G.oh));
-        for (const g of gres) { g.imgs.forEach((im, c) => { const o = ghosts[c]; for (let k = 0; k < o.length; k++) o[k] += im[k] * udcT; }); ghostList.push(...g.list); }
-        ghostList.sort((a, b) => b.strength - a.strength);
-      }
+      const { ghosts, ghostList } = await ghostP;
       opt = { chans, ghosts, ghostList, sources };
       this.optCache = { key: optKey, data: opt };
     }
@@ -552,8 +558,13 @@ export class Engine {
       sw += ww; sm += ww * y; sl += ww * Math.log(y + 1e-30);
     }
     const mean = sm / sw, logMean = Math.exp(sl / sw);
+    // the brightest few percent of the frame that are not light sources (walls, windows, sky) for highlight protection
+    const lit = [];
+    for (let k = 0; k < rate.length; k += 3) if (!isLight[k]) lit.push(Math.max(0, rate[k]));
+    lit.sort((p, q) => p - q);
+    const pHi = lit.length ? lit[Math.min(lit.length - 1, Math.floor(0.97 * lit.length))] : 0;
     const preview = xyzPreview(X, Y, Z, w, h);
-    return { mean, logMean, max: pct(1), preview, pw: w, ph: h, Y, X, Z, depth, spec, isLight, rate, uLo, uHi, qm, x0m: G.x0 + i0 * qm, y0m: G.y0 - j0 * qm, i0, j0, Wc, Wlum };
+    return { mean, logMean, pHi, max: pct(1), preview, pw: w, ph: h, Y, X, Z, depth, spec, isLight, rate, uLo, uHi, qm, x0m: G.x0 + i0 * qm, y0m: G.y0 - j0 * qm, i0, j0, Wc, Wlum };
   }
 
   /** Fast interactive preview of a 3D scene (no optics/sensor): returns { data RGBA, w, h, Y, depth } */
@@ -799,7 +810,7 @@ export class Engine {
       if (met.isLight[o] || met.rate[o] < thr) continue;
       const key = ((j / T) | 0) * 4096 + ((i / T) | 0);
       let t = tiles.get(key);
-      if (!t) { t = { w: 0, x: 0, y: 0, s: new Float64Array(MB), i0: i, i1: i, j0: j, j1: j }; tiles.set(key, t); }
+      if (!t) { t = { key, w: 0, x: 0, y: 0, s: new Float64Array(MB), i0: i, i1: i, j0: j, j1: j }; tiles.set(key, t); }
       t.i0 = Math.min(t.i0, i); t.i1 = Math.max(t.i1, i); t.j0 = Math.min(t.j0, j); t.j1 = Math.max(t.j1, j);
       const y = met.rate[o];
       t.w += y; t.x += y * (met.x0m + (i + 0.5) * met.qm); t.y += y * (met.y0m - (j + 0.5) * met.qm);
@@ -807,10 +818,34 @@ export class Engine {
     }
     const tl = [...tiles.values()].sort((a, b) => b.w - a.w).slice(0, Math.max(0, Q.maxSources - out.length));
     for (const t of tl) out.push({ tanX: t.x / t.w / cam.k, tanY: t.y / t.w / cam.k, spd: Array.from(unbin(t.s)), w: t.w, kind: 'region', ext: [((t.i1 - t.i0 + 1) * met.qm) / cam.k, ((t.j1 - t.j0 + 1) * met.qm) / cam.k] });
+    // everything else in the frame also sends light down every ghost path: a coarse grid of extended "veil" sources
+    // (their ghosts are broad, so they are traced on a coarse grid). This is the scene-dependent veiling glare.
+    const used = new Set(tl.map((t) => t.key));
+    // lights already traced individually: skip their own pixels (every other light still feeds the veil at its
+    // real brightness)
+    const discs = out.filter((s) => s.kind === 'light').map((s) => [(s.tanX * cam.k - met.x0m) / met.qm - 0.5, (met.y0m - s.tanY * cam.k) / met.qm - 0.5, Math.max(1.5, (s.ext[0] * cam.k) / met.qm / 2 + 1)]);
+    const inDisc = (i, j) => discs.some(([x, y, r]) => (i - x) ** 2 + (j - y) ** 2 <= r * r);
+    const VT = Math.max(T, Math.ceil(Math.max(w, h) / 12));
+    const vt = new Map();
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const o = j * w + i;
+      if (met.isLight[o] && inDisc(i, j)) continue;
+      if (met.rate[o] >= thr && used.has(((j / T) | 0) * 4096 + ((i / T) | 0))) continue;
+      const y = met.rate[o];
+      if (!(y > 0)) continue;
+      const key = ((j / VT) | 0) * 4096 + ((i / VT) | 0);
+      let t = vt.get(key);
+      if (!t) { t = { w: 0, x: 0, y: 0, s: new Float64Array(MB), i0: i, i1: i, j0: j, j1: j }; vt.set(key, t); }
+      t.i0 = Math.min(t.i0, i); t.i1 = Math.max(t.i1, i); t.j0 = Math.min(t.j0, j); t.j1 = Math.max(t.j1, j);
+      t.w += y; t.x += y * (met.x0m + (i + 0.5) * met.qm); t.y += y * (met.y0m - (j + 0.5) * met.qm);
+      for (let m = 0; m < MB; m++) t.s[m] += met.spec[o * MB + m] * area;
+    }
+    out.veil = [...vt.values()].map((t) => ({ tanX: t.x / t.w / cam.k, tanY: t.y / t.w / cam.k, spd: Array.from(unbin(t.s)), w: t.w, kind: 'veil', ext: [((t.i1 - t.i0 + 1) * met.qm) / cam.k, ((t.j1 - t.j0 + 1) * met.qm) / cam.k] }));
+    out.thr = thr;
     return out;
   }
 
-  _runGhosts(cfg, cam, G, Q, job, sources, gen) {
+  _runGhosts(cfg, cam, G, Q, job, sources, gen, sceneKey) {
     const udcT = cam.info.udcT;
     const ghostP = [];
     if (sources.length && cfg.ghosts !== false) {
@@ -819,11 +854,29 @@ export class Engine {
         const sub = sources.slice(w * per, (w + 1) * per);
         if (!sub.length) continue;
         const gjob = {
-          lensSpec: cam.spec, fNumber: cfg.camera.lens.fNumber, imageZ: cam.imageZ, pinhole: cam.pinhole, diff: cam.diff,
+          sceneKey, lensSpec: cam.spec, fNumber: cfg.camera.lens.fNumber, imageZ: cam.imageZ, pinhole: cam.pinhole, diff: cam.diff,
           channels: job.channels, trans: cam.trans, grid: { q: G.q, x0: G.ox0, y0: G.oy0, frame: [0, G.ow, 0, G.oh] },
           ghost: { sensorR: cam.body.sensorR ?? 0.03, grid: Q.ghostGrid, maxPairs: 80 },
         };
         ghostP.push(this.pool.run('ghosts', { job: gjob, sources: sub }, { worker: (w + 1) % this.pool.size, gen }));
+      }
+    }
+    // the rest of the scene: coarse ghost grid, upsampled below
+    const veil = sources.veil || [];
+    const F = Math.max(1, Math.round(Math.max(G.ow, G.oh) / 128));
+    const vw = Math.ceil(G.ow / F), vh = Math.ceil(G.oh / F);
+    if (veil.length && cfg.ghosts !== false) {
+      const per = Math.ceil(veil.length / this.pool.size);
+      for (let w = 0; w < this.pool.size; w++) {
+        const sub = veil.slice(w * per, (w + 1) * per);
+        if (!sub.length) continue;
+        const gjob = {
+          sceneKey, lensSpec: cam.spec, fNumber: cfg.camera.lens.fNumber, imageZ: cam.imageZ, pinhole: cam.pinhole, diff: cam.diff,
+          channels: job.channels, trans: cam.trans, grid: { q: G.q * F, x0: G.ox0, y0: G.oy0, frame: [0, vw, 0, vh] },
+          // ghosts fainter than ~3e-5 of the clip level are invisible even when dozens of them overlap
+          ghost: { sensorR: cam.body.sensorR ?? 0.03, grid: 8, maxPairs: 48, minRate: (sources.thr || 0) * 3e-5 * F * F },
+        };
+        ghostP.push(this.pool.run('ghosts', { job: gjob, sources: sub }, { worker: w % this.pool.size, gen }).then((r) => ({ ...r, coarse: F, list: [] })));
       }
     }
     return Promise.all(ghostP).then((gres) => {
@@ -831,7 +884,10 @@ export class Engine {
       if (gres.length) {
         const C = cam.channels.length;
         ghosts = Array.from({ length: C }, () => new Float32Array(G.ow * G.oh));
-        for (const g of gres) { g.imgs.forEach((im, c) => { const o = ghosts[c]; for (let k = 0; k < o.length; k++) o[k] += im[k] * udcT; }); ghostList.push(...g.list); }
+        for (const g of gres) {
+          if (g.coarse) { g.imgs.forEach((im, c) => upsampleAdd(ghosts[c], G.ow, G.oh, im, vw, vh, g.coarse, udcT)); continue; }
+          g.imgs.forEach((im, c) => { const o = ghosts[c]; for (let k = 0; k < o.length; k++) o[k] += im[k] * udcT; }); ghostList.push(...g.list);
+        }
         ghostList.sort((a, b) => b.strength - a.strength);
       }
       return { ghosts, ghostList };
@@ -857,10 +913,11 @@ function basis(c) {
 }
 function profile(p, w) {
   const c = w[0] * p.dir[0] + w[1] * p.dir[1] + w[2] * p.dir[2];
-  if (c >= p.cosIn) return 1;
-  if (c <= p.cosOut) return p.back ?? 0;
+  const k = p.cut ? (() => { const t = Math.max(0, Math.min(1, (w[1] - p.cut.s0) / (p.cut.s1 - p.cut.s0))); return 1 - (1 - p.cut.leak) * t * t * (3 - 2 * t); })() : 1;
+  if (c >= p.cosIn) return k;
+  if (c <= p.cosOut) return (p.back ?? 0) * k;
   const t = (c - p.cosOut) / (p.cosIn - p.cosOut);
-  return (p.back ?? 0) + (1 - (p.back ?? 0)) * t * t * (3 - 2 * t);
+  return ((p.back ?? 0) + (1 - (p.back ?? 0)) * t * t * (3 - 2 * t)) * k;
 }
 /** XYZ (absolute) -> display-referred sRGB preview with a global exposure key and gentle highlight roll-off */
 function xyzPreview(X, Y, Z, w, h, white) {

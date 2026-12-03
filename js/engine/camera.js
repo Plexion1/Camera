@@ -2,7 +2,9 @@
 // focus, pupils, spectral channels in electrons, transmission, field tables (distortion, lateral colour,
 // relative illumination, residual field blur) and handy readouts.
 import { buildLens, setFNumber, focusBest, focusAt, paraxial, idealScale, chiefHeight, pupilGrid, objectPoint, rmsSpot, lensTransmission, mediaIndices, coatingReflectance, cloneSpec } from './lens.js';
-import { withProtector, pinholeSpec } from './lenses.js';
+import { withProtector, withPanel, pinholeSpec } from './lenses.js';
+import { panelOptics } from './stack.js';
+import { lensScatter } from './scatter.js';
 import { makeIris, irisAreaFraction, udcTransmission, udcPadFraction, UDC_PANELS } from './aperture.js';
 import { buildChannels, pitchOf, isoGain, readNoiseAt } from './sensor.js';
 import { LAMBDA, NL, DL, H_PLANCK, C_LIGHT, sample } from './spectra.js';
@@ -21,7 +23,11 @@ export function deriveCamera(cam) {
   const body = cam.body;
   const pinhole = !!cam.lens.pinhole;
   const baseSpec = pinhole ? pinholeSpec(cam.lens.pinhole.D, cam.lens.pinhole.f) : cam.lens.spec;
-  const prot = withProtector(baseSpec, pinhole ? null : cam.protector);
+  // under-display camera: the panel's layer stack sets its colour, loss and reflections
+  const udc = !pinhole && cam.udc?.panel ? { ...UDC_PANELS[cam.udc.panel] } : null;
+  const panel = udc ? panelOptics(udc, udcTransmission(udc)) : null;
+  const withP = withPanel(baseSpec, panel);
+  const prot = withProtector(withP.spec, pinhole ? null : cam.protector);
   const spec = prot.spec;
   const L = buildLens(spec);
   if (!pinhole) setFNumber(L, cam.lens.fNumber);
@@ -42,29 +48,23 @@ export function deriveCamera(cam) {
   // working f-number (effective, incl. close focus)
   const Nw = 1 / (2 * Math.sqrt(sin2));
   // spectral transmission of optics (+ UDC panel tint)
-  const udc = cam.udc?.panel ? { ...UDC_PANELS[cam.udc.panel] } : null;
-  const trans = sample((l) => {
-    let t = lensTransmission(L, l);
-    if (udc) t *= 0.55 + 0.45 / (1 + Math.exp(-(l - 445) / 18)); // yellowish polyimide / encapsulation stack
-    return t;
-  });
+  const trans = sample((l) => lensTransmission(L, l));
+  if (panel) for (let i = 0; i < NL; i++) trans[i] *= panel.T[i];
   // channels and photon conversion (electrons per second per photosite, per unit spectral radiance)
   const ch = buildChannels(body);
   const pitch = pitchOf(body) * 1e-3; // mm
   const Apix = (pitch * 1e-3) ** 2 * (body.fill ?? 1); // m²
   const unit = Float64Array.from(LAMBDA, (l) => Math.PI * sin2 * irisArea * Apix * DL * (l * 1e-9) / (H_PLANCK * C_LIGHT));
   const channels = ch.names.map((n, c) => ({ name: n, S: ch.S[c], unit, key: `${body.cfa}|${body.irCut}|${body.bsi}|${n}|${unit[20].toExponential(5)}` }));
-  // veiling glare: scatter from surfaces (more for uncoated) + barrel
-  let sumR = 0;
-  const nI = mediaIndices(L, 550);
-  for (let i = 0; i < L.n; i++) if (!L.ideal[i]) sumR += coatingReflectance(L.coat[i], nI[i], nI[i + 1], 550);
+  // veiling glare from surface microroughness and dust (scene-dependent glare comes from the ghost tracer)
   const diag = Math.hypot(body.w, body.h);
-  const glare = { eta: Math.min(0.2, 0.003 + 0.08 * sumR + (udc ? 0.01 : 0)), r0: diag * 0.25 };
+  const sc = pinhole ? null : lensScatter(L, spec, diag / 2);
+  const glare = sc ? { eta: sc.eta550, tab: sc.tab, lr0: sc.lr0, dlr: sc.dlr, parts: sc.parts.length } : { eta: 0, tab: null };
   const dirt = !pinhole && cam.protector?.type && cam.protector.type !== 'none' && cam.protector.dirt ? cam.protector.dirt : null;
   const diff = { M: 1024, epR: p.epR, iris, udc, dirt };
   const field = computeField(L, p, k, focusDist, body, channels, irisFn, pinhole);
   const out = {
-    L, spec, specOffset: prot.offset, pinhole, imageZ, p, k, fw, Nw, sin2, trans, channels, cfa: ch, glare, diff, field, focusDist, irisFn, irisArea,
+    L, spec, specOffset: prot.offset + withP.offset, pinhole, panel, imageZ, p, k, fw, Nw, sin2, trans, channels, cfa: ch, glare, diff, field, focusDist, irisFn, irisArea,
     pitch, body, udc, isIdeal,
   };
   out.info = cameraInfo(out, cam);

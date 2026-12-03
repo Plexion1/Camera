@@ -6,6 +6,7 @@
 //   k: conic constant, asph: even asphere coefficients for ρ^4, ρ^6, ...
 //   stop: true marks the aperture stop (iris). ideal: true marks a perfect thin lens of focal length f.
 import { indexFn } from './glass.js';
+import { LAMBDA } from './spectra.js';
 
 export const LAMBDA_D = 587.56;
 
@@ -588,6 +589,12 @@ const COAT_LAYERS = {
 /** Reflectance of a coated interface from medium n1 into n2 at wavelength nm. Coating faces medium of lower index. */
 export function coatingReflectance(type, n1, n2, nm) {
   if (Math.abs(n1 - n2) < 1e-6) return 0;
+  // measured / computed reflectance spectrum (e.g. a display stack) sampled on LAMBDA
+  if (type && type.table) {
+    const t = type.table, x = (nm - LAMBDA[0]) / (LAMBDA[1] - LAMBDA[0]);
+    const i = Math.max(0, Math.min(t.length - 2, Math.floor(x))), f = Math.max(0, Math.min(1, x - i));
+    return t[i] * (1 - f) + t[i + 1] * f;
+  }
   if (type === 'nano') {
     const base = ((n1 - n2) / (n1 + n2)) ** 2;
     return Math.min(base, 0.0004 + 0.0012 * ((nm - 540) / 220) ** 2);
@@ -620,10 +627,11 @@ export function coatingReflectance(type, n1, n2, nm) {
 export function lensTransmission(L, nm) {
   const nIdx = mediaIndices(L, nm);
   let T = 1;
-  for (let i = 0; i < L.n; i++) if (!L.ideal[i]) T *= 1 - coatingReflectance(L.coat[i], nIdx[i], nIdx[i + 1], nm);
+  // (a display panel's own losses are in its stack transmission)
+  for (let i = 0; i < L.n; i++) if (!L.ideal[i] && !L.spec.surfaces[i].panel) T *= 1 - coatingReflectance(L.coat[i], nIdx[i], nIdx[i + 1], nm);
   // bulk absorption ~0.2%/cm of glass
   let glassPath = 0;
-  for (let i = 0; i < L.n - 1; i++) if (nIdx[i + 1] > 1.01) glassPath += L.z[i + 1] - L.z[i];
+  for (let i = 0; i < L.n - 1; i++) if (nIdx[i + 1] > 1.01 && !L.spec.surfaces[i].panel) glassPath += L.z[i + 1] - L.z[i];
   return T * Math.exp(-0.002 * glassPath / 10);
 }
 

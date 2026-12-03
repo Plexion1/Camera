@@ -75,7 +75,7 @@ export class Scene3D {
 
   // ---------------------------------------------------------------- lights
   /**
-   * Spherical lamp. opts: { lumens | candela | nits, spd, prof:{dir:[x,y,z], inner, outer (deg half-angles), back}, flicker:{hz,duty} }
+   * Spherical lamp. opts: { lumens | candela | nits, spd, prof:{dir:[x,y,z], inner, outer (deg half-angles), back, cut:{deg, soft, leak}}, flicker:{hz,duty} }
    * Lumens are for the bare (isotropic) bulb; with a profile, candela sets the on-axis intensity.
    */
   lamp(pos, r, opts = {}) {
@@ -87,7 +87,11 @@ export class Scene3D {
     const m = this.mat({ kind: 'emit', emit: L, albedo: [0.8, 0.8, 0.8] });
     const li = this.lights.length;
     const obj = this.sphere(pos, r, m, null, { lightIdx: li, noShadow: true });
-    const prof = opts.prof ? { dir: norm(opts.prof.dir), cosIn: Math.cos((opts.prof.inner ?? 30) * D2R), cosOut: Math.cos((opts.prof.outer ?? 60) * D2R), back: opts.prof.back ?? 0 } : null;
+    const pc = opts.prof?.cut; // { deg: cut-off elevation, soft: width (deg), leak: fraction above it }
+    const prof = opts.prof ? {
+      dir: norm(opts.prof.dir), cosIn: Math.cos((opts.prof.inner ?? 30) * D2R), cosOut: Math.cos((opts.prof.outer ?? 60) * D2R), back: opts.prof.back ?? 0,
+      cut: pc ? { s0: Math.sin((pc.deg - (pc.soft ?? 0.5) / 2) * D2R), s1: Math.sin((pc.deg + (pc.soft ?? 0.5) / 2) * D2R), leak: pc.leak ?? 0.03 } : null,
+    } : null;
     this.lights.push({ type: 'sphere', c: pos, r, L, prof, flicker: opts.flicker || null, obj });
     this._illum(opts.spd || 'A', nits * r * r * (opts.weight ?? 1));
     return li;

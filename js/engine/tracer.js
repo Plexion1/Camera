@@ -455,10 +455,17 @@ function profileFactor(l, wx, wy, wz) {
   const p = l.prof;
   if (!p) return 1;
   const c = wx * p.dir[0] + wy * p.dir[1] + wz * p.dir[2];
-  if (c >= p.cosIn) return 1;
-  if (c <= p.cosOut) return p.back ?? 0;
+  if (c >= p.cosIn) return cutFactor(p, wy);
+  if (c <= p.cosOut) return (p.back ?? 0) * cutFactor(p, wy);
   const t = (c - p.cosOut) / (p.cosIn - p.cosOut);
-  return (p.back ?? 0) + (1 - (p.back ?? 0)) * t * t * (3 - 2 * t);
+  return ((p.back ?? 0) + (1 - (p.back ?? 0)) * t * t * (3 - 2 * t)) * cutFactor(p, wy);
+}
+/** headlamp cut-off: above a world elevation the beam drops to a small leak (sy = sine of the emission elevation) */
+export function cutFactor(p, sy) {
+  const k = p.cut;
+  if (!k) return 1;
+  const t = Math.max(0, Math.min(1, (sy - k.s0) / (k.s1 - k.s0)));
+  return 1 - (1 - k.leak) * t * t * (3 - 2 * t);
 }
 /** transmittance along a shadow ray (glass passes, meshes/cut-outs partially); 0 if blocked */
 function shadowT(ox, oy, oz, dx, dy, dz, tmax, skipObj, Tout) {
@@ -1328,6 +1335,7 @@ export function traceMeter(job, rowFactorFn) {
   }
   if (job.gatherRays) gE.set(smoothGather(gPm, gE, gOK, gw, gh, 2));
   let ci = 0, cj = 0;
+  const mcache = new Map();
   CTX.gather = (px, py, pz, nx, ny, nz, refl, out) => {
     if (!job.gatherRays) return;
     const fx = ci / G, fy = cj / G;
@@ -1343,7 +1351,21 @@ export function traceMeter(job, rowFactorFn) {
       ws += ww;
       for (let m = 0; m < M; m++) Eg[m] += ww * gE[g * M + m];
     }
-    if (ws > 0) for (let m = 0; m < M; m++) out[m] += (refl[m] * Eg[m]) / ws;
+    if (ws > 0) { for (let m = 0; m < M; m++) out[m] += (refl[m] * Eg[m]) / ws; return; }
+    // no screen-space neighbour on this surface (e.g. a surface seen in a mirror): coarse world cache, as in the
+    // main trace, so reflections are metered with their indirect light
+    const cs = Math.pow(2, Math.ceil(Math.log2(Math.max(8, Math.hypot(px - B.o[0], py - B.o[1], pz - B.o[2]) * 0.04))));
+    const cx = Math.floor(px / cs), cy = Math.floor(py / cs), cz = Math.floor(pz / cs);
+    const key = (Math.log2(cs) | 0) * 1e15 + (((cx * 73856093) ^ (cy * 19349663) ^ (cz * 83492791)) >>> 0) * 32 + (Math.round(nx * 1.5) + 2) * 9 + (Math.round(ny * 1.5) + 2) * 3 + (Math.round(nz * 1.5) + 2);
+    let e = mcache.get(key);
+    if (!e) {
+      const saveH = { ...H }, saveP = { ...P }, saveFP = { ...FP }, saveJ = CTX.jit;
+      e = new Float64Array(M);
+      gatherAt(px, py, pz, nx, ny, nz, 16, 1, hash32(cx * 7919 + cy * 31 + cz * 17), e);
+      mcache.set(key, e);
+      Object.assign(H, saveH); Object.assign(P, saveP); Object.assign(FP, saveFP); CTX.jit = saveJ;
+    }
+    for (let m = 0; m < M; m++) out[m] += refl[m] * e[m];
   };
   const wt1 = new Float64Array(M).fill(1);
   const auxM = new Float64Array(12);

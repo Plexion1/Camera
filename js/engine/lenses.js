@@ -79,6 +79,23 @@ export function withProtector(spec, prot) {
   return { spec: out, offset: 2 };
 }
 
+/**
+ * Put an under-display panel in front of the lens: a plate of the panel's thickness whose two faces carry the
+ * stack's own reflectance spectra (front: seen from outside; back: what the lens sees, incl. the patterned pads),
+ * then an air gap. Marked `protector` (not editable, drawn as a cover) and `panel` (its transmission is the stack's).
+ */
+export function withPanel(spec, optics, gap = 0.4) {
+  if (!optics) return { spec, offset: 0 };
+  const out = cloneSpec(spec);
+  const sd0 = Math.max(...out.surfaces.slice(0, 3).map((s) => s.sd || 1)) * 2.2 + 0.5;
+  out.surfaces.unshift(
+    { r: Infinity, t: optics.thickness, glass: 'N-BK7', sd: sd0, coat: { table: Array.from(optics.Rfront) }, protector: true, panel: true },
+    { r: Infinity, t: gap, glass: 'AIR', sd: sd0, coat: { table: Array.from(optics.Rback) }, protector: true, panel: true },
+  );
+  out.name = `${spec.name} under a display`;
+  return { spec: out, offset: 2 };
+}
+
 /** A pinhole "lens": an aperture of diameter D (mm) at distance f (mm) from the sensor. */
 export function pinholeSpec(D, f) {
   return { name: `Pinhole ${D.toFixed(2)} mm @ ${f} mm`, surfaces: [{ r: Infinity, t: f, stop: true, ideal: true, f: 1e12, sd: D / 2, coat: 'none' }] };
