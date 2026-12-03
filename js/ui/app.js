@@ -843,7 +843,7 @@ function build() {
     if (id === 'lens') d.addEventListener('toggle', () => { if (d.open) refreshPanel('lens'); });
     aside.append(d);
   }
-  app.append(header, stagewrap, aside);
+  app.replaceChildren(header, stagewrap, aside);
   refreshAll();
   setupViewer();
 }
