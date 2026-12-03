@@ -42,6 +42,9 @@ function interpTable(table, start, step) {
 }
 
 export const d65 = interpTable(D65_TABLE, 380, 10);
+// CIE D50 relative SPD, 380..780 every 10 nm (graphic-arts / colour-lab daylight)
+const D50_TABLE = [24.49, 29.87, 49.31, 56.51, 60.03, 57.82, 74.83, 87.25, 90.61, 91.37, 95.11, 91.96, 95.72, 96.61, 97.13, 102.10, 100.75, 102.32, 100.00, 97.73, 98.92, 93.50, 97.69, 99.27, 99.04, 95.72, 98.86, 95.67, 98.19, 103.00, 99.13, 87.38, 91.60, 92.89, 76.85, 86.51, 92.58, 78.23, 57.69, 82.92, 78.27];
+export const d50 = interpTable(D50_TABLE, 380, 10);
 
 /** Planck spectral radiance (relative, normalised to 1 at 560 nm) */
 export function planck(l, T) {
@@ -80,6 +83,7 @@ const addArr = (a, b, k = 1) => { const o = new Float64Array(NL); for (let i = 0
 // Illuminant / emitter library. `spd` is relative; it is normalised later to a luminance.
 export const ILLUMINANTS = {
   D65: { name: 'Daylight D65 (overcast/shade)', spd: sample(d65) },
+  D50: { name: 'Daylight D50 (colour-viewing booth)', spd: sample(d50) },
   SUN: { name: 'Direct sunlight (~5500 K)', spd: sample((l) => d65(l) * planck(l, 5000) / planck(l, 6504)) },
   A: { name: 'Tungsten bulb (2856 K)', spd: sample((l) => planck(l, 2856)) },
   HALOGEN: { name: 'Halogen (3200 K)', spd: sample((l) => planck(l, 3200)) },

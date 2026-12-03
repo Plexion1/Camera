@@ -8,7 +8,7 @@ LAYOUT: viewfinder left, dials column right (desktop); stacked viewfinder, shutt
 :root{color-scheme:light dark;
   --bg:light-dark(#ecebe7,#121315);--body:light-dark(#f8f7f4,#1b1d20);--panel:light-dark(#ffffff,#202326);
   --ink:light-dark(#18191b,#ecebe6);--mute:light-dark(#62656b,#9a9ea6);--line:light-dark(#d9d7d1,#2f3338);
-  --grid:light-dark(#e6e4df,#2a2e33);--accent:#e8442b;--accent-ink:#fff;--screen:#0b0c0d;
+  --grid:light-dark(#e6e4df,#2a2e33);--s1:light-dark(#257de0,#338ced);--s2:light-dark(#f47230,#e76624);--accent:#e8442b;--accent-ink:#fff;--screen:#0b0c0d;
   --ok:light-dark(#2d7d4f,#5cc489);--warn:light-dark(#9a6400,#f0b545);
   --num:'Barlow Semi Condensed',system-ui,sans-serif}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
@@ -80,7 +80,7 @@ input[type=range]{width:100%;accent-color:var(--accent);height:28px}
 .btn{border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:0 12px;min-height:38px;cursor:pointer;font-size:14px}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 .fig{position:relative;height:190px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
-.fig.tall{height:240px}.fig.sq{height:auto;aspect-ratio:1}
+.fig.tall{height:240px}.fig.cc{height:auto;aspect-ratio:3/2}.fig.sq{height:auto;aspect-ratio:1}
 .fig canvas{position:absolute;inset:0;width:100%;height:100%}
 .tip{font-size:12px;color:var(--mute);min-height:1.4em;font-family:var(--num)}
 table.info{width:100%;border-collapse:collapse;font-size:13px}

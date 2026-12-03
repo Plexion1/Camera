@@ -202,7 +202,7 @@ export class Engine {
   }
 
   /** Geometry for the render grid (ideal coordinates) and the output (real sensor coordinates). */
-  geometry(cam, view, quality) {
+  geometry(cam, view, quality, distortionCorrected = false) {
     const Q = QUALITY[quality] || QUALITY.standard;
     const N = Q.N;
     const b = cam.body;
@@ -214,13 +214,27 @@ export class Engine {
       let pw = Math.min(b.resX, Math.floor((0.62 * N) / s / 2) * 2);
       let ph = Math.min(b.resY, Math.round((pw * b.h) / b.w / 2) * 2);
       const u = view.roi ? view.roi[0] : 0.5, v = view.roi ? view.roi[1] : 0.5;
-      const px0 = Math.max(0, Math.min(b.resX - pw, Math.round(u * b.resX - pw / 2)));
-      const py0 = Math.max(0, Math.min(b.resY - ph, Math.round(v * b.resY - ph / 2)));
+      // the crop shown (display coordinates: after the ISP's distortion correction, when that is on)
+      const dpx0 = Math.max(0, Math.min(b.resX - pw, Math.round(u * b.resX - pw / 2)));
+      const dpy0 = Math.max(0, Math.min(b.resY - ph, Math.round(v * b.resY - ph / 2)));
       const ow = pw * s, oh = ph * s;
+      const dox0 = -b.w / 2 + dpx0 * pitch, doy0 = b.h / 2 - dpy0 * pitch;
+      const g = Math.min(wt.length - 1, 1);
+      // ...and the patch of real photosites behind it: corrected display point x shows ideal x·alpha, which the
+      // lens put at real radius ρ(ideal); simulate the sensor there so the correction never samples outside it
+      let px0 = dpx0, py0 = dpy0;
+      if (distortionCorrected) {
+        const T = wt[g], n = T.scale.length, rid = (m) => ((T.rhoMax * m) / (n - 1)) * T.scale[m];
+        const toReal = (ri) => { let m = 1; while (m < n - 1 && rid(m) < ri) m++; const a = rid(m - 1), c = rid(m), t = c > a ? (ri - a) / (c - a) : 0; return ((m - 1 + Math.max(0, Math.min(1, t))) * T.rhoMax) / (n - 1); };
+        const hd = Math.hypot(b.w, b.h) / 2, sc = toReal(hd) / hd, alpha = sc > 1 ? 1 / sc : 1;
+        const dcx = dox0 + (ow * q) / 2, dcy = doy0 - (oh * q) / 2, ri = Math.hypot(dcx, dcy) * alpha;
+        const k = ri > 1e-9 ? (toReal(ri) / ri) * alpha : 1 / T.scale[0];
+        px0 = Math.max(0, Math.min(b.resX - pw, Math.round((dcx * k + b.w / 2) / pitch - pw / 2)));
+        py0 = Math.max(0, Math.min(b.resY - ph, Math.round((b.h / 2 - dcy * k) / pitch - ph / 2)));
+      }
       const ox0 = -b.w / 2 + px0 * pitch, oy0 = b.h / 2 - py0 * pitch;
       const cx = ox0 + (ow * q) / 2, cy = oy0 - (oh * q) / 2;
       const rho = Math.hypot(cx, cy);
-      const g = Math.min(wt.length - 1, 1);
       const tt = Math.min(95.999, (rho / wt[g].rhoMax) * 95);
       const sc = wt[g].scale[Math.floor(tt)];
       const icx = cx * sc, icy = cy * sc;
@@ -229,7 +243,7 @@ export class Engine {
       const i0 = Math.round(N / 2 - rw / 2), j0 = Math.round(N / 2 - rh / 2);
       return {
         mode: 'native', N, q, x0, y0, frame: [i0, i0 + rw, j0, j0 + rh], rx0: x0 + i0 * q, ry0: y0 - j0 * q, rw, rh,
-        ow, oh, ox0, oy0, s, px0, py0, pw, ph, B: 1, pitch, Q, wt,
+        ow, oh, ox0, oy0, s, px0, py0, pw, ph, B: 1, pitch, Q, wt, dox0, doy0, dpx0, dpy0,
       };
     }
     // fit: whole sensor
@@ -272,7 +286,7 @@ export class Engine {
     const scene = cfg.scene;
     await this.loadScene(scene);
     if (gen !== this.gen) throw new Error('cancelled');
-    const G = this.geometry(cam, cfg.view || { mode: 'fit' }, cfg.quality || 'standard');
+    const G = this.geometry(cam, cfg.view || { mode: 'fit' }, cfg.quality || 'standard', !!cfg.isp?.corrections?.distortion);
     const Q = G.Q;
     const C = cam.channels.length;
     const body = cam.body;
@@ -491,7 +505,7 @@ export class Engine {
       gain, olpf: body.olpf || 0, crosstalk: body.crosstalk || 0, bloom: body.bloom ?? 0.0, frac, mix,
     };
     const P = {
-      geo: { mode: G.mode, q: G.q, rx0: G.rx0, ry0: G.ry0, rw: G.rw, rh: G.rh, ox0: G.ox0, oy0: G.oy0, ow: G.ow, oh: G.oh, s: G.s, B: G.B, px0: G.px0 || 0, py0: G.py0 || 0 },
+      geo: { mode: G.mode, q: G.q, rx0: G.rx0, ry0: G.ry0, rw: G.rw, rh: G.rh, ox0: G.ox0, oy0: G.oy0, dox0: G.dox0 ?? G.ox0, doy0: G.doy0 ?? G.oy0, ow: G.ow, oh: G.oh, s: G.s, B: G.B, px0: G.px0 || 0, py0: G.py0 || 0 },
       chans: opt.chans.map((a) => Float32Array.from(a)), ghosts: opt.ghosts ? opt.ghosts.map((a) => Float32Array.from(a)) : null,
       warp: G.wt, veil, veilRow, sensor, exposure: { t }, correction,
       isp: { ...cfg.isp, ccm: cal.ccm, wb: cal.wb }, colors: cam.channels.map((ch) => hexRGB(CHANNEL_COLORS[ch.name] || '#ffffff')),
@@ -505,6 +519,7 @@ export class Engine {
       meterMap: is3d ? { Y: met.Y, depth: met.depth, w: met.pw, h: met.ph, qm: met.qm, x0: met.x0m, y0: met.y0m } : null, bins: opt.bins || null,
       exposure: { t, iso, ev: Math.log2((100 * (cfg.camera.lens.fNumber || cam.info.N) ** 2) / (t * iso)), clipE, flicker },
       calibration: cal, ghostList: opt.ghostList, sources: opt.sources, stats, ms: performance.now() - t0,
+      correction: correction ? { alpha: correction.alpha, distortion: !!corrections.distortion } : null, chanIdx: rgbIdx,
     };
   }
 
@@ -639,10 +654,11 @@ export class Engine {
     const Dep = 2 * cam.p.epR, k = cam.k;
     const uf = isFinite(cam.focusDist) ? 1 / cam.focusDist : 0;
     const uLo = Math.max(0, (isFinite(met.uLo) ? met.uLo : 0) * 0.9), uHi = Math.max(uLo + 1e-12, (isFinite(met.uHi) ? met.uHi : 0) * 1.1);
-    const duT = (1.5 * G.q) / Math.max(1e-9, Dep * k);
-    const nB = Math.max(1, Math.min(Q.maxBins, Math.ceil((uHi - uLo) / duT) + 1));
-    const du = nB > 1 ? (uHi - uLo) / (nB - 1) : 1;
-    const binDepth = (b) => (nB === 1 ? 1 / Math.max(1e-9, 0.5 * (uLo + uHi)) : 1 / Math.max(1e-9, uLo + b * du));
+    // one slice sits exactly on the focal plane; slices widen away from it (where the blur is large anyway)
+    const duT = (1.0 * G.q) / Math.max(1e-9, Dep * k);
+    const us = depthSlices(uLo, uHi, uf, duT, Q.maxBins);
+    const nB = us.length;
+    const binDepth = (b) => 1 / Math.max(1e-9, us[b]);
     // ---- traced region = frame + blur margin
     const blurPx = (Dep * k * Math.max(Math.abs(uLo - uf), Math.abs(uHi - uf))) / G.q;
     const [fi0, fi1, fj0, fj1] = G.frame;
@@ -676,7 +692,7 @@ export class Engine {
     const nChunks = this.pool.size * 8, chunk = Math.ceil((tj1 - tj0) / nChunks);
     const tjob = {
       gather: { gi0, gj0, gw, gh, gP, gE: gEs, gOK },
-      grid: { N: G.N, q: G.q, x0: G.x0, y0: G.y0, k }, cols: [ti0, ti1], cam: pose, SS: Q.SS, W, bins: { uMin: uLo, du, n: nB },
+      grid: { N: G.N, q: G.q, x0: G.x0, y0: G.y0, k }, cols: [ti0, ti1], cam: pose, SS: Q.SS, W, bins: { us: Float64Array.from(us), n: nB },
       gatherStep: Q.gatherStep, gatherRays: Q.gatherRays, bounces: Q.bounces, rowTiming: ex.rowTiming, maxDepth: Math.max(Q.maxDepth, Math.min(24, scene.depth || 0)), nShadow: Q.nShadow, nRect: Q.nRect, nRough: Q.nRough, seed: cfg.seed || 1,
     };
     let done = 0;
@@ -772,7 +788,7 @@ export class Engine {
       }
     });
     const { ghosts, ghostList } = await ghostP;
-    return { chans, ghosts, ghostList, sources, bins: { n: nB, uLo, du, depths: order.map(binDepth), margin } };
+    return { chans, ghosts, ghostList, sources, bins: { n: nB, uLo, us, depths: order.map(binDepth), margin } };
   }
 
   /** Ghost sources for a 3D scene: every lamp / panel light / the sun (even outside the frame, if not hidden) + bright extended regions */
@@ -919,6 +935,32 @@ export class Engine {
   optimizeLens(spec, vars, opts, iterations, onProgress) {
     return this.pool.run('optimize', { spec, vars, opts, iterations }, { onProgress });
   }
+}
+
+/**
+ * Depth slices (inverse distances u = 1/z, ascending) covering [uLo, uHi] with one slice on the focus uf.
+ * Steps start at duT (≈ 1 px change of defocus blur) next to focus and grow geometrically (ratio r) so that no
+ * more than maxN slices are needed; the blur assigned to a point is then off by at most ~(r-1)/2 of its own size.
+ */
+export function depthSlices(uLo, uHi, uf, duT, maxN) {
+  if (!(uHi > uLo)) return [Math.max(0, uLo)];
+  const a = Math.min(uHi, Math.max(uLo, uf));
+  const cnt = (len, r) => (len <= 1e-15 ? 0 : r === 1 ? Math.ceil(len / duT - 1e-9) : Math.ceil(Math.log(1 + (len * (r - 1)) / duT) / Math.log(r) - 1e-9));
+  const need = (r) => 1 + cnt(a - uLo, r) + cnt(uHi - a, r);
+  let r = 1;
+  if (need(1) > maxN) { let lo = 1, hi = 64; for (let it = 0; it < 50; it++) { const m = (lo + hi) / 2; if (need(m) > maxN) lo = m; else hi = m; } r = hi; }
+  const us = [a];
+  for (const sg of [-1, 1]) {
+    const lim = sg < 0 ? uLo : uHi;
+    let u = a, st = duT;
+    for (let it = 0; it < maxN && Math.abs(lim - u) > 1e-15; it++) {
+      u += sg * st; st *= r;
+      if (sg * (lim - u) < 0.5 * st) u = lim; // a sliver left over: end on the limit instead
+      us.push(u);
+    }
+  }
+  us.sort((x, y) => x - y);
+  return us.filter((u, i) => i === 0 || u - us[i - 1] > 1e-15);
 }
 
 const D2R = Math.PI / 180;

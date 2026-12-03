@@ -74,8 +74,10 @@ import { SRGB_TO_BASIS as S_TB } from './spectra.js';
 
 function prepMaterial(m) {
   const o = { ...m };
-  o.refl = binsFromRGB(...(m.albedo || [0.5, 0.5, 0.5]), new Float64Array(M));
-  if (m.albedo2) o.refl2 = binsFromRGB(...m.albedo2, new Float64Array(M));
+  // measured spectral reflectance (bins) wins over an RGB albedo
+  o.refl = m.reflBins ? Float64Array.from(m.reflBins) : binsFromRGB(...(m.albedo || [0.5, 0.5, 0.5]), new Float64Array(M));
+  if (m.refl2Bins) o.refl2 = Float64Array.from(m.refl2Bins);
+  else if (m.albedo2) o.refl2 = binsFromRGB(...m.albedo2, new Float64Array(M));
   if (m.kind === 'metal') { o.metalR = Float64Array.from(METALS[m.metal || 'silver']); if (m.tint) { const t = binsFromRGB(...m.tint, new Float64Array(M)); for (let k = 0; k < M; k++) o.metalR[k] *= t[k]; } }
   if (m.emit) o.emit = Float64Array.from(m.emit);
   if (m.kind === 'glass') { o.ior = m.ior || 1.52; o.absorb = m.absorb ? Float64Array.from(m.absorb) : null; }
@@ -338,7 +340,35 @@ function periodicFrac(x0, x1, p, a, b) {
   return (G(x1) - G(x0)) / w;
 }
 /** pattern value (fraction of colour B / coverage) over the footprint box centred at (A, Bc) */
+/** fraction of [x0, x1] inside [lo, hi] (box filter; a point sample when the footprint is empty) */
+function spanFrac(x0, x1, lo, hi) {
+  const w = x1 - x0;
+  if (w <= 1e-12) return x0 >= lo && x0 < hi ? 1 : 0;
+  return Math.max(0, Math.min(x1, hi) - Math.max(x0, lo)) / w;
+}
 function patternCover(pt, A, B, wa, wb) {
+  if (pt.type === 'star') {
+    // Siemens star / converging-line wedge: pt.n spokes (pt.n may be fractional for a wedge cut from a far-off star)
+    const x = A - (pt.cx || 0), y = B - (pt.cy || 0), r = Math.hypot(x, y);
+    if (pt.r0 && r < pt.r0) return pt.mid ?? 0.5;
+    const per = (2 * Math.PI) / pt.n, th = Math.atan2(y, x) + (pt.phase || 0);
+    const hw = (0.5 * Math.sqrt(Math.max(wa * wb, 1e-18))) / Math.max(r, 1e-9); // footprint in angle
+    return periodicFrac(th - hw, th + hw, per, 0, per / 2);
+  }
+  if (pt.type === 'chirp') {
+    // bars across local a whose period sweeps geometrically from p0 (a = -L/2) to p1 (a = +L/2)
+    const L = pt.L, r = pt.p1 / pt.p0, lr = Math.log(r);
+    const cyc = (a) => { const t = Math.max(0, Math.min(1, a / L + 0.5)); return (L / pt.p0) * (1 - Math.pow(r, -t)) / lr; };
+    return periodicFrac(cyc(A - wa / 2), cyc(A + wa / 2), 1, 0, 0.5);
+  }
+  if (pt.type === 'rect') {
+    // a rotated rectangle (slanted-edge target), exact box-filtered coverage
+    const c = Math.cos(pt.angle || 0), s = Math.sin(pt.angle || 0);
+    const x = c * (A - (pt.cx || 0)) + s * (B - (pt.cy || 0)), y = -s * (A - (pt.cx || 0)) + c * (B - (pt.cy || 0));
+    const ha = Math.abs(c) * wa / 2 + Math.abs(s) * wb / 2, hb = Math.abs(s) * wa / 2 + Math.abs(c) * wb / 2;
+    const f = Math.sqrt((wa * wb) / Math.max(1e-18, 4 * ha * hb));
+    return spanFrac(x - ha * f, x + ha * f, -pt.w / 2, pt.w / 2) * spanFrac(y - hb * f, y + hb * f, -pt.h / 2, pt.h / 2);
+  }
   let a = A, b = B, ha = wa / 2, hb = wb / 2;
   if (pt.angle) {
     const c = Math.cos(pt.angle), s = Math.sin(pt.angle);
@@ -1006,7 +1036,7 @@ function camBasis(cam) {
 /**
  * Trace a block of grid rows. job: {
  *   grid: {N, q, x0, y0, k}, rows: [j0, j1], cols: [i0, i1], cam: {pos, yaw, pitch, roll}, SS (sub-samples per axis),
- *   W: Float64Array[CB][M] rate weights per (channel, sub-band) row, bins: {uMin, du, n}, gatherStep, gatherRays, bounces,
+ *   W: Float64Array[CB][M] rate weights per (channel, sub-band) row, bins: {us (inverse depths, ascending), n}, gatherStep, gatherRays, bounces,
  *   rowTiming (for PWM), maxDepth, nShadow, nRect }
  * returns per bin: { idx: Int32Array, alpha: Float32Array, vals: Float32Array(n*CB) }
  */
@@ -1123,7 +1153,7 @@ export function traceBlock(job, rowFactorFn) {
   const vtmp = new Float64Array(CB), vout = new Float32Array(CB);
   const aux = new Float64Array(12);
   const wt1 = new Float64Array(M).fill(1);
-  const { uMin, du } = job.bins;
+  const US = job.bins.us; // slice inverse depths, ascending
   const fwd = B.f;
   const SS2 = SS * SS;
   for (let j = j0; j < j1; j++) {
@@ -1151,8 +1181,10 @@ export function traceBlock(job, rowFactorFn) {
         for (let r = 0; r < nRec; r++) {
           const z = REC_Z[r];
           const u = z === Infinity ? 0 : 1 / Math.max(1e-9, z);
-          let bf = (u - uMin) / du;
-          bf = Math.max(0, Math.min(nB - 1, bf));
+          let bf;
+          if (nB === 1 || u <= US[0]) bf = 0;
+          else if (u >= US[nB - 1]) bf = nB - 1;
+          else { let lo = 0, hi = nB - 1; while (hi - lo > 1) { const md = (lo + hi) >> 1; if (US[md] <= u) lo = md; else hi = md; } bf = lo + (u - US[lo]) / (US[hi] - US[lo]); }
           let b = Math.floor(bf);
           if (b < nB - 1 && bf - b > dither) b++;
           // rates for this record

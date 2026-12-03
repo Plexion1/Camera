@@ -12,6 +12,8 @@ import { SCENES3D, buildScene3D } from '../scenes3d/index.js';
 import { draw as drawTex } from '../scenes/kit.js';
 import { CAMERA_PRESETS, SENSOR_SIZES, SHUTTERS, ISOS, fmtShutter, eflFor } from './presets.js';
 import * as D from './draw.js';
+import { chartProjector, measureColour, measureEdges, tileCropCentre, labToCss, linearize, GREYS } from './chartlab.js';
+import { LAYOUT } from '../scenes/testchart.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 function el(tag, props = {}, ...kids) {
@@ -86,9 +88,23 @@ function getScene(cam) {
   if (sceneCache.key !== key) sceneCache = { key, scene: buildScene(S.scene.id, S.scene.params, { hTan: b.w / 2 / k, vTan: b.h / 2 / k }, { image: S.upload }) };
   return sceneCache.scene;
 }
+/** a viewpoint with `fit` puts the camera on its line of sight at the distance where fit.w × fit.h fills the frame */
+function fitView(v) {
+  const b = S.body, f = S.pinhole.on ? S.pinhole.f : S.efl;
+  const d = Math.max(v.fit.w / (b.w / f), v.fit.h / (b.h / f)) * (v.fit.margin ?? 1.05);
+  const y = (v.yaw * Math.PI) / 180, p = (v.pitch * Math.PI) / 180;
+  const dir = [Math.sin(y) * Math.cos(p), Math.sin(p), Math.cos(y) * Math.cos(p)];
+  v.pos = v.fit.center.map((c, i) => c - dir[i] * d);
+  v.focus = d;
+}
 function ensurePose(scene) {
   if (S.scene.kind !== '3d') return null;
-  if (!S.pose) { const v = scene.views[S.scene.view] || scene.views[0]; S.pose = { pos: [...v.pos], yaw: v.yaw, pitch: v.pitch, roll: v.roll || 0 }; }
+  const v = scene.views[S.scene.view] || scene.views[0];
+  if (v.fit) {
+    const key = `${S.pinhole.on ? S.pinhole.f : S.efl.toFixed(4)}:${S.body.w}:${S.body.h}`;
+    if (v.fitKey !== key) { fitView(v); v.fitKey = key; S.pose = null; }
+  }
+  if (!S.pose) S.pose = { pos: [...v.pos], yaw: v.yaw, pitch: v.pitch, roll: v.roll || 0 };
   return S.pose;
 }
 function ispCfg() {
@@ -204,6 +220,15 @@ function paint() {
   g.imageSmoothingEnabled = !view.pixel && w < view.img.width * 2.5;
   g.imageSmoothingQuality = 'high';
   g.drawImage(view.img, x * dpr, y * dpr, w * dpr, h * dpr);
+  if (CL.show && CL.res && CL.forR === R && S.stage === 'final' && R) {
+    // outline the regions the chart measurements read (photo pixels -> screen)
+    const sx = (w * dpr) / R.post.w, sy = (h * dpr) / R.post.h;
+    const box = (b, col) => { g.strokeStyle = col; g.strokeRect(x * dpr + b.x0 * sx, y * dpr + b.y0 * sy, (b.x1 - b.x0 + 1) * sx, (b.y1 - b.y0 + 1) * sy); };
+    g.lineWidth = Math.max(1, dpr);
+    for (const p of CL.res.colour?.patches || []) if (p) box(p.box, '#ffd400');
+    for (const q of CL.res.colour?.greys || []) if (q) box(q.box, '#00e0ff');
+    for (const e of CL.res.edges) box(e.box, '#ff3b8b');
+  }
 }
 function toast(msg, ms = 2200) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('on');
@@ -239,7 +264,7 @@ function frameUV(u, v) {
   // image (u, v) -> whole-sensor (u, v), accounting for a 100% crop
   if (!R || R.geometry.mode !== 'native') return [u, v];
   const G = R.geometry, b = S.body;
-  return [(G.px0 + u * G.pw) / b.resX, (G.py0 + v * G.ph) / b.resY];
+  return [((G.dpx0 ?? G.px0) + u * G.pw) / b.resX, ((G.dpy0 ?? G.py0) + v * G.ph) / b.resY];
 }
 async function livePreview() {
   if (previewBusy) { previewWant = true; return; }
@@ -750,6 +775,180 @@ panel('science', 'Science view', () => {
   cvM.addEventListener('pointermove', (e) => { if (!sciMTF) return; const r = cvM.getBoundingClientRect(); mtTip.textContent = D.drawMTF(cvM, sciMTF.mtf, sciMTF.nyq, e.clientX - r.left) || ''; });
   return out;
 });
+// ------------------------------------------------------------------------------------------ chart measurements
+const CL = { res: null, full: null, busy: false, show: false, forR: null, msg: '' };
+const rating = (v, steps, words) => { for (let i = 0; i < steps.length; i++) if (v < steps[i]) return words[i]; return words[words.length - 1]; };
+panel('chart', 'Chart measurements', () => {
+  const out = [];
+  const scene = sceneCache.scene;
+  if (!scene?.chart) {
+    out.push(note('Measures sharpness, colour accuracy and noise from a test chart, the way camera-review labs do. It works in the "Test lab" scene and the flat "Test chart".'));
+    out.push(el('button', { class: 'btn primary', type: 'button', onclick: () => { S.scene = { kind: '3d', id: 'lab', params: {}, view: 0 }; S.pose = null; S.crop = null; S.focus.tapped = false; $('#qscene').value = '3d:lab'; refreshAll(); changed(true); } }, 'Go to the test lab'));
+    return out;
+  }
+  out.push(el('table', { class: 'info', id: 'chartnums' }));
+  out.push(el('div', { class: 'chips' },
+    el('button', { class: 'btn primary', type: 'button', id: 'chartfull', onclick: measureFull }, 'Measure sharpness at full resolution'),
+    toggle({ label: 'Show measured areas', get: () => CL.show, set: (v) => { CL.show = v; paint(); } })));
+  out.push(el('p', { class: 'tip', id: 'chartmsg' }, CL.msg));
+  out.push(el('span', { class: 'lab' }, 'Sharpness (MTF from the slanted edges)'));
+  const mt = el('div', { class: 'fig' }, el('canvas', { id: 'chartmtf', 'aria-label': 'MTF curves measured from slanted edges' }));
+  const mtTip = el('div', { class: 'tip' }, 'Move over the chart to read values.');
+  out.push(mt, el('div', { class: 'legend', id: 'chartleg' }), mtTip);
+  out.push(el('table', { class: 'info', id: 'chartedges' }));
+  out.push(el('span', { class: 'lab' }, 'Colour: true colour (top-left) against the photo (bottom-right), ΔE00 on each'));
+  const cc = el('div', { class: 'fig cc' }, el('canvas', { id: 'chartcc', 'aria-label': 'ColorChecker patches: true against measured colour' }));
+  const ccTip = el('div', { class: 'tip' }, 'Move over a patch for its numbers.');
+  out.push(cc, ccTip);
+  out.push(el('span', { class: 'lab' }, 'Tone: how bright each grey step comes out'));
+  const tn = el('div', { class: 'fig' }, el('canvas', { id: 'charttone', 'aria-label': 'Tone response from the grey scale' }));
+  const tnTip = el('div', { class: 'tip' }, '');
+  out.push(tn, tnTip);
+  out.push(note('MTF50 is the finest detail the camera keeps at half contrast, in line widths per picture height (higher is sharper). ΔE00 is the colour difference a person sees: under 2 is hard to spot, over 6 is obvious. Colour-only ΔC leaves out brightness. Measurements follow ISO 12233 (slanted edge) and CIEDE2000.'));
+  const cvM = mt.querySelector('canvas'), cvC = cc.querySelector('canvas'), cvT = tn.querySelector('canvas');
+  cvM.addEventListener('pointermove', (e) => { const r = cvM.getBoundingClientRect(); mtTip.textContent = D.drawEdgeMTF(cvM, chartSeries(), e.clientX - r.left) || ''; });
+  cvM.addEventListener('pointerleave', () => D.drawEdgeMTF(cvM, chartSeries()));
+  cvC.addEventListener('pointermove', (e) => { const c = CL.res?.colour; if (!c) return; const r = cvC.getBoundingClientRect(); ccTip.textContent = D.drawPatchCompare(cvC, c.patches, c.refCss, c.measCss, [e.clientX - r.left, e.clientY - r.top]) || ''; });
+  cvC.addEventListener('pointerleave', () => { const c = CL.res?.colour; if (c) D.drawPatchCompare(cvC, c.patches, c.refCss, c.measCss); });
+  cvT.addEventListener('pointermove', (e) => { const c = CL.res?.colour; if (!c) return; const r = cvT.getBoundingClientRect(); tnTip.textContent = D.drawTone(cvT, c.greys, e.clientX - r.left) || ''; });
+  cvT.addEventListener('pointerleave', () => { const c = CL.res?.colour; if (c) D.drawTone(cvT, c.greys); });
+  requestAnimationFrame(() => updateChart());
+  return out;
+});
+/** MTF series for the plot: centre, and the average of the corners (full-resolution results when measured) */
+function chartSeries() {
+  const edges = CL.full?.edges?.length ? CL.full.edges : CL.res?.edges || [];
+  const avg = (list) => {
+    if (!list.length) return null;
+    const f = list[0].f.filter((v) => v <= 1);
+    const mtf = f.map((x) => list.reduce((s, e) => s + interpAt(e.f, e.mtf, x), 0) / list.length);
+    return { f, mtf };
+  };
+  const out = [];
+  const c = avg(edges.filter((e) => e.tile === 0)), k = avg(edges.filter((e) => e.tile > 0));
+  if (c) out.push({ name: 'Centre', role: 's1', ...c });
+  if (k) out.push({ name: 'Corners', role: 's2', ...k });
+  return out;
+}
+function interpAt(f, m, x) { for (let i = 1; i < f.length; i++) if (f[i] >= x) { const t = (x - f[i - 1]) / (f[i] - f[i - 1] || 1); return m[i - 1] * (1 - t) + m[i] * t; } return m[m.length - 1]; }
+/** analyse the current photo (colour, tone, noise, and edges at the photo's own resolution) */
+function analyseChart() {
+  const scene = sceneCache.scene;
+  if (!R || !scene?.chart || R === CL.forR) return;
+  CL.forR = R; CL.full = null; CL.res = null; CL.msg = '';
+  const proj = chartProjector(R, scene, S.scene.kind === '3d' ? S.pose : null);
+  if (!proj) return;
+  const img = { data: R.post.final, w: R.post.w, h: R.post.h };
+  const colour = measureColour(img, proj, scene.illum);
+  if (colour) {
+    colour.refCss = colour.patches.map((p) => (p ? labToCss(p.ref) : '#000'));
+    colour.measCss = colour.patches.map((p) => (p ? `rgb(${p.rgb.map((v) => Math.round(255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055))).join(',')})` : '#000'));
+  }
+  const edges = measureEdges(img, proj);
+  CL.res = { colour, edges, proj, native: R.geometry.mode === 'native', B: R.geometry.mode === 'native' ? 1 : R.geometry.B };
+  if (!colour && !edges.length) CL.msg = 'The chart is not in the picture (or too small): pick the "Chart, filling the frame" viewpoint.';
+}
+function updateChart() {
+  analyseChart();
+  const det = $('#p-chart');
+  if (!det || !det.open || !$('#chartnums')) return;
+  const res = CL.res, b = S.body;
+  $('#chartmsg').textContent = CL.msg;
+  const rows = [];
+  const full = CL.full?.edges?.length ? CL.full : null;
+  const edges = full ? full.edges : res?.edges || [];
+  // MTF50 in cycles per sensor pixel -> line widths per picture height
+  const scale = full ? 1 : 1 / (res?.B || 1);
+  const lwph = (cpp) => 2 * cpp * scale * b.resY;
+  const mean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
+  const m50 = (list) => { const v = list.map((e) => e.mtf50).filter((x) => x != null); return v.length ? mean(v) : null; };
+  const cE = edges.filter((e) => e.tile === 0), kE = edges.filter((e) => e.tile > 0);
+  const tag = full ? '' : ' (preview)';
+  if (cE.length && m50(cE) != null) rows.push([`Sharpness, centre${tag}`, `${Math.round(lwph(m50(cE)))} LW/PH · MTF50 ${(m50(cE) * scale).toFixed(2)} cy/px`]);
+  if (kE.length && m50(kE) != null) rows.push([`Sharpness, corners${tag}`, `${Math.round(lwph(m50(kE)))} LW/PH (${Math.round((100 * m50(kE)) / Math.max(1e-6, m50(cE) || m50(kE)))}% of centre)`]);
+  if (full) {
+    const nq = cE.map((e) => e.mtfNyq).filter((x) => x != null);
+    if (nq.length) rows.push(['Contrast at Nyquist, centre', `${Math.round(mean(nq) * 100)}%${mean(nq) > 0.15 ? ' (moiré and false colour likely)' : ''}`]);
+  }
+  const c = res?.colour;
+  if (c) {
+    rows.push(['Colour error ΔC00 (18 colours)', `${c.meanDC.toFixed(1)} · ${rating(c.meanDC, [2.5, 5, 8], ['excellent', 'good', 'fair', 'poor'])}`]);
+    rows.push(['Overall ΔE00 (mean · worst)', `${c.meanDE.toFixed(1)} · ${c.maxDE.toFixed(1)} ${c.worst}`]);
+    rows.push(['Exposure', `${c.exposureEV >= 0 ? '+' : ''}${c.exposureEV.toFixed(2)} stops vs. true grey`]);
+    rows.push(['White balance error (greys)', `ΔC ${c.wbError.toFixed(1)}`]);
+    rows.push(['Colour saturation', `${Math.round(c.saturation * 100)}% of true`]);
+    const snr = full?.snr18 ?? c.snr18;
+    if (snr != null) rows.push([`Noise: SNR at 18% grey${full?.snr18 != null ? ', 100% pixels' : res.native ? '' : ' (preview pixels)'}`, `${snr.toFixed(1)} dB`]);
+  }
+  const sc = sceneCache.scene;
+  if (sc?.chart?.texLimited) rows.push(['Chart drawing', `flat image, ${(sc.chart.texLimited * sc.chart.right[0]).toFixed(2)} mm per texel: use the Test lab for exact edges`]);
+  $('#chartnums').replaceChildren(...rows.map(([a, v]) => el('tr', {}, el('td', {}, a), el('td', {}, v))));
+  // per-location table
+  const byTile = LAYOUT.tiles.map((t, ti) => {
+    const h = edges.find((e) => e.tile === ti && e.vertical), v = edges.find((e) => e.tile === ti && !e.vertical);
+    if (!h && !v) return null;
+    const f = (e) => (e && e.mtf50 != null ? `${Math.round(lwph(e.mtf50))}` : '–');
+    return el('tr', {}, el('td', {}, t.name), el('td', {}, `across ${f(h)} · up-down ${f(v)} LW/PH`));
+  }).filter(Boolean);
+  $('#chartedges').replaceChildren(...byTile);
+  const ser = chartSeries();
+  $('#chartleg').replaceChildren(...ser.map((s) => el('span', {}, el('i', { style: `background:var(--${s.role})` }), s.name)));
+  if ($('#chartmtf')) D.drawEdgeMTF($('#chartmtf'), ser);
+  if (c && $('#chartcc')) D.drawPatchCompare($('#chartcc'), c.patches, c.refCss, c.measCss);
+  if (c && $('#charttone')) D.drawTone($('#charttone'), c.greys);
+  if (CL.show) paint();
+}
+/** render 100% crops over each slanted-edge tile and the grey scale, and measure them at the sensor's own pixels */
+async function measureFull() {
+  const scene = sceneCache.scene, res = CL.res;
+  if (!R || !scene?.chart || !res || CL.busy || busy) return;
+  const btn = $('#chartfull');
+  CL.busy = true; if (btn) btn.disabled = true;
+  const baseR = R;
+  const pose = S.pose ? JSON.parse(JSON.stringify(S.pose)) : null;
+  const Gn = engine.geometry(baseR.cam, { mode: 'native', roi: [0.5, 0.5] }, 'standard');
+  const pxScale = baseR.geometry.mode === 'native' ? 1 : baseR.geometry.B;
+  const cfg = {
+    camera: cameraCfg(baseR.focusUsed), scene, pose, isp: ispCfg(), quality: 'standard', seed: 1,
+    exposure: { ...S.exposure, mode: 'manual', shutter: baseR.exposure.t, iso: baseR.exposure.iso },
+  };
+  const jobs = LAYOUT.tiles.map((t, ti) => ({ ti, name: t.name, c: tileCropCentre(res.proj, ti, Gn.pw, Gn.ph, pxScale) })).filter((j) => j.c);
+  const g7 = LAYOUT.greys[7];
+  jobs.push({ grey: true, name: 'grey scale', c: [g7.cx, g7.cy] });
+  const edges = [], crops = [];
+  let snr18 = null;
+  try {
+    for (let k = 0; k < jobs.length; k++) {
+      const j = jobs[k];
+      const uv = res.proj.sensorUV(j.c[0], j.c[1], S.body);
+      if (!uv || uv[0] < 0 || uv[0] > 1 || uv[1] < 0 || uv[1] > 1) continue;
+      CL.msg = `Measuring ${j.name} at 100% (${k + 1} of ${jobs.length})…`; if ($('#chartmsg')) $('#chartmsg').textContent = CL.msg;
+      const r = await engine.render({ ...cfg, view: { mode: 'native', roi: uv } }, (txt, f) => setProgress((k + f) / jobs.length, `Chart ${k + 1}/${jobs.length}: ${txt}`));
+      if (R !== baseR) throw new Error('cancelled');
+      const proj = chartProjector(r, scene, pose);
+      const img = { data: r.post.final, w: r.post.w, h: r.post.h };
+      crops.push({ name: j.name, img, proj });
+      if (j.grey) {
+        const L = linearize(img);
+        const q = LAYOUT.greys[7];
+        const pts = [[-1, -1], [1, 1], [-1, 1], [1, -1]].map(([sx, sy]) => proj(q.cx + sx * q.w * 0.3, q.cy + sy * q.h * 0.3));
+        const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+        const x0 = Math.max(0, Math.ceil(Math.min(...xs))), x1 = Math.min(L.w - 1, Math.floor(Math.max(...xs))), y0 = Math.max(0, Math.ceil(Math.min(...ys))), y1 = Math.min(L.h - 1, Math.floor(Math.max(...ys)));
+        let s = 0, s2 = 0, n = 0;
+        for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { const v = L.Y[y * L.w + x]; s += v; s2 += v * v; n++; }
+        if (n > 16) { const m = s / n, sd = Math.sqrt(Math.max(0, s2 / n - m * m)); snr18 = sd > 0 ? 20 * Math.log10(m / sd) : null; }
+      } else edges.push(...measureEdges(img, proj, j.ti));
+    }
+    CL.full = { edges, snr18, crops };
+    CL.msg = edges.length ? `Measured ${edges.length} edges at the sensor's full resolution.` : 'No edges could be measured at 100% (is the chart in focus and in the frame?).';
+  } catch (e) {
+    CL.msg = String(e.message || e).includes('cancelled') ? 'Stopped: the settings changed while measuring.' : `Could not measure: ${String(e.message || e).split('\n')[0]}`;
+    if (!String(e.message || e).includes('cancelled')) console.error(e);
+  } finally {
+    CL.busy = false; if (btn) btn.disabled = false; setProgress(1, '');
+    updateChart();
+  }
+}
 let sciMTF = null, sciKey = '';
 async function updateScience(force) {
   const det = $('#p-science');
@@ -787,6 +986,7 @@ async function updateScience(force) {
 }
 function updateInfo() {
   hud();
+  updateChart();
   if (S.focus.mode === 'auto') refreshPanel('lens');
   if (S.scene.kind === '3d' && !$('#p-scene .chips button')) refreshPanel('scene');
   updateScience(false);
@@ -847,6 +1047,7 @@ function build() {
     const d = el('details', { id: `p-${id}`, open: open.has(id) }, el('summary', {}, p.title, el('small')), el('div', { class: 'sec' }));
     if (id === 'science') d.addEventListener('toggle', () => { if (d.open) { refreshPanel('science'); } });
     if (id === 'lens') d.addEventListener('toggle', () => { if (d.open) refreshPanel('lens'); });
+    if (id === 'chart') d.addEventListener('toggle', () => { if (d.open) refreshPanel('chart'); });
     aside.append(d);
   }
   app.replaceChildren(header, stagewrap, aside);
@@ -857,4 +1058,4 @@ function build() {
 applyPreset('phone');
 build();
 changed(true);
-window.__lab = { S, engine, render, applyPreset: (id) => { applyPreset(id); refreshAll(); }, get R() { return R; } };
+window.__lab = { S, engine, render, CL, cameraCfg, ispCfg, get scene() { return sceneCache.scene; }, applyPreset: (id) => { applyPreset(id); refreshAll(); }, get R() { return R; } };

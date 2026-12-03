@@ -2,20 +2,14 @@
 // Units: mm. Light levels are physical (lumens, candela, lux, cd/m²) so exposure and HDR range emerge.
 import { Scene3D, woodTex, noiseTex, brickTex, facadeTex, hex, draw, rng, dirYP } from './kit3d.js';
 import { chartTexture } from '../scenes/chart.js';
-import { COLORCHECKER } from '../scenes/kit.js';
+import { addColorChecker } from '../scenes/testchart.js';
+import { LAB_SCENES } from './lab.js';
 import { drawUI, drawPhoto, drawText } from '../scenes/art.js';
 import { MORE_SCENES, screenContent } from './more.js';
 
 // ------------------------------------------------------------------------------------------ helpers
 function chartMat(S) { return S.mat({ albedo: [1, 1, 1], tex: S.tex(chartTexture()), coat: { ior: 1.5, rough: 0.35 } }); }
-function colorChecker(S, pos, width, rot) {
-  const tex = S.tex((c, w, h) => {
-    c.fillStyle = '#111'; c.fillRect(0, 0, w, h);
-    const cw = w / 6, ch = h / 4;
-    COLORCHECKER.forEach((rgb, i) => { c.fillStyle = `rgb(${rgb})`; c.fillRect((i % 6) * cw + cw * 0.08, Math.floor(i / 6) * ch + ch * 0.08, cw * 0.84, ch * 0.84); });
-  }, 600, 400);
-  S.quad(pos, [width, width / 1.5], S.mat({ albedo: [1, 1, 1], tex }), rot);
-}
+function colorChecker(S, pos, width) { addColorChecker(S, pos, width); }
 function tvContent(kind) {
   return (c, w, h) => {
     if (kind === 'ui') { drawUI(c, w, h); return; }
@@ -147,7 +141,7 @@ export const SCENES3D = {
   },
 };
 
-Object.assign(SCENES3D, MORE_SCENES);
+Object.assign(SCENES3D, LAB_SCENES, MORE_SCENES);
 
 /** extra: { image } — the user's uploaded photo (RGBA texture) for screens/prints that show it */
 export function buildScene3D(id, params, extra = {}) {

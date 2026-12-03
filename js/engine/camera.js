@@ -37,7 +37,11 @@ export function deriveCamera(cam) {
   const isIdeal = spec.surfaces.every((s) => s.ideal || (!isFinite(s.r) && (s.glass || 'AIR') === 'AIR') || s.protector);
   if (pinhole) L.imageZ = L.z[L.n - 1] + cam.lens.pinhole.f;
   else if (isIdeal) focusAt(L, focusDist);
-  else focusBest(L, focusDist);
+  else {
+    // autofocus maximises contrast at fine detail on this sensor: ~0.12 and 0.25 cycles per pixel
+    const pitch = body.w / body.resX;
+    focusBest(L, focusDist, [0.12 / pitch, 0.25 / pitch]);
+  }
   const imageZ = L.imageZ;
   const p = paraxial(L);
   const k = idealScale(L, focusDist);

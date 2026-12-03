@@ -334,7 +334,7 @@ function buildUpload(p, ctx, assets) {
 const ILLUM_OPTS = opt({ D65: 'Daylight 6500K', SUN: 'Sun 5000K', A: 'Tungsten', LED4000: 'LED 4000K', LED2700: 'Warm LED', TRI: 'Fluorescent', HPS: 'Sodium' });
 export const SCENES = [
   {
-    id: 'chart', name: 'Test chart', desc: 'Colour checker, Siemens star, zone plate, slanted edge, fine text on a grey wall.', build: buildChart,
+    id: 'chart', name: 'Test chart', desc: 'Resolution & colour chart: slanted edges, Siemens stars, frequency sweeps, colour checker, grey scale and fine print on a grey wall. (The 3D Test lab version uses measured patch spectra.)', build: buildChart,
     params: [
       { key: 'distance', label: 'Distance (m)', type: 'range', min: 0.3, max: 10, step: 0.1, def: 2 },
       { key: 'fill', label: 'Chart size in frame', type: 'range', min: 0.2, max: 3, step: 0.05, def: 0.9 },

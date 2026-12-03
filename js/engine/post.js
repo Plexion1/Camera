@@ -361,15 +361,16 @@ function lensCorrect(rgb, w, h, P, opts) {
   const g = P.geo, corr = P.correction;
   if (!corr) return rgb;
   const pitch = g.mode === 'native' ? g.q * g.s : g.q;
-  const x0 = g.ox0, y0 = g.oy0;
+  const x0 = g.ox0, y0 = g.oy0; // where the simulated photosites are
+  const dx0 = g.dox0 ?? x0, dy0 = g.doy0 ?? y0; // where the corrected picture is
   const out = rgb.map(() => new Float32Array(w * h));
   for (let c = 0; c < 3; c++) {
     const tab = corr.inv[c];
     const src = rgb[c];
     for (let j = 0; j < h; j++) {
-      const y = y0 - (j + 0.5) * pitch;
+      const y = dy0 - (j + 0.5) * pitch;
       for (let i = 0; i < w; i++) {
-        const x = x0 + (i + 0.5) * pitch;
+        const x = dx0 + (i + 0.5) * pitch;
         const r = Math.hypot(x, y) * corr.alpha; // ideal radius shown at this pixel
         const tt = Math.min(tab.n - 1.000001, (r / tab.rMax) * (tab.n - 1));
         const a = Math.floor(tt), f = tt - a;

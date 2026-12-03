@@ -227,3 +227,83 @@ export function ramp(t) {
   const mix = (p, q, f) => p.map((v, i) => v + (q[i] - v) * f);
   return t < 0.4 ? mix(a, b, t / 0.4) : t < 0.8 ? mix(b, c, (t - 0.4) / 0.4) : mix(c, d, (t - 0.8) / 0.2);
 }
+
+// ------------------------------------------------------------------------------------------ chart measurements
+const ROLE = { s1: '--s1', s2: '--s2' };
+/**
+ * MTF curves from slanted edges. series: [{ name, f: [cycles/pixel], mtf: [...], role: 's1'|'s2' }].
+ * x axis in cycles per pixel to 1.0 with the Nyquist frequency (0.5) marked. Returns hover text.
+ */
+export function drawEdgeMTF(cv, series, hoverX = null) {
+  const { g, w, h } = fitCanvas(cv);
+  const pad = { l: 34, r: 8, t: 8, b: 22 };
+  const fMax = 1, vMax = Math.max(1.05, Math.min(1.6, Math.max(1, ...series.flatMap((s) => s.mtf.filter((_, i) => s.f[i] <= fMax))) * 1.05));
+  const X = (f) => pad.l + (f / fMax) * (w - pad.l - pad.r), Y = (v) => h - pad.b - (v / vMax) * (h - pad.t - pad.b);
+  g.strokeStyle = css('--grid'); g.fillStyle = css('--mute'); g.lineWidth = 1; g.font = '11px "Barlow Semi Condensed", system-ui';
+  for (let v = 0; v <= vMax + 1e-9; v += 0.25) { g.beginPath(); g.moveTo(pad.l, Y(v)); g.lineTo(w - pad.r, Y(v)); g.stroke(); g.fillText(`${Math.round(v * 100)}%`, 2, Y(v) + 4); }
+  for (const f of [0.25, 0.75]) g.fillText(f.toFixed(2), X(f) - 10, h - 6);
+  g.textAlign = 'right'; g.fillText('cycles per pixel', w - pad.r, h - 6); g.textAlign = 'left';
+  g.strokeStyle = css('--accent'); g.setLineDash([3, 3]); g.beginPath(); g.moveTo(X(0.5), pad.t); g.lineTo(X(0.5), h - pad.b); g.stroke(); g.setLineDash([]);
+  g.fillStyle = css('--accent'); g.fillText('Nyquist', X(0.5) + 4, pad.t + 10);
+  // 50% reference
+  g.strokeStyle = css('--mute'); g.setLineDash([1, 3]); g.beginPath(); g.moveTo(pad.l, Y(0.5)); g.lineTo(w - pad.r, Y(0.5)); g.stroke(); g.setLineDash([]);
+  for (const s of series) {
+    g.strokeStyle = css(ROLE[s.role] || '--ink'); g.lineWidth = 2; g.lineJoin = 'round'; g.beginPath();
+    s.f.forEach((f, i) => { if (f <= fMax) g.lineTo(X(f), Y(s.mtf[i])); });
+    g.stroke();
+  }
+  if (hoverX == null || !series.length) return null;
+  const f = ((hoverX - pad.l) / (w - pad.l - pad.r)) * fMax;
+  if (f < 0 || f > fMax) return null;
+  g.strokeStyle = css('--mute'); g.lineWidth = 1; g.beginPath(); g.moveTo(X(f), pad.t); g.lineTo(X(f), h - pad.b); g.stroke();
+  const parts = series.map((s) => {
+    let k = 0; for (let i = 0; i < s.f.length; i++) if (Math.abs(s.f[i] - f) < Math.abs(s.f[k] - f)) k = i;
+    g.fillStyle = css(ROLE[s.role] || '--ink'); g.strokeStyle = css('--panel'); g.lineWidth = 2;
+    g.beginPath(); g.arc(X(s.f[k]), Y(s.mtf[k]), 4, 0, 7); g.fill(); g.stroke();
+    return `${s.name} ${Math.round(s.mtf[k] * 100)}%`;
+  });
+  return `${f.toFixed(2)} cycles/pixel: ${parts.join(' · ')}`;
+}
+/** ColorChecker comparison: each patch split diagonally, true colour top-left, the photo's colour bottom-right */
+export function drawPatchCompare(cv, patches, refCss, measCss, hover = null) {
+  const { g, w, h } = fitCanvas(cv);
+  const cols = 6, rows = 4, gap = 3;
+  const cw = (w - gap * (cols - 1)) / cols, ch = (h - gap * (rows - 1)) / rows;
+  let hit = null;
+  patches.forEach((p, i) => {
+    const x = (i % cols) * (cw + gap), y = Math.floor(i / cols) * (ch + gap);
+    if (!p) { g.fillStyle = css('--grid'); g.fillRect(x, y, cw, ch); return; }
+    g.fillStyle = refCss[i]; g.beginPath(); g.moveTo(x, y); g.lineTo(x + cw, y); g.lineTo(x, y + ch); g.closePath(); g.fill();
+    g.fillStyle = measCss[i]; g.beginPath(); g.moveTo(x + cw, y); g.lineTo(x + cw, y + ch); g.lineTo(x, y + ch); g.closePath(); g.fill();
+    g.font = '600 11px "Barlow Semi Condensed", system-ui'; g.textAlign = 'right';
+    const light = p.meas[0] > 60;
+    g.fillStyle = light ? '#111' : '#fff';
+    g.fillText(p.dE.toFixed(1), x + cw - 4, y + ch - 5);
+    if (hover && hover[0] >= x && hover[0] < x + cw && hover[1] >= y && hover[1] < y + ch) {
+      hit = p; g.strokeStyle = css('--ink'); g.lineWidth = 2; g.strokeRect(x + 1, y + 1, cw - 2, ch - 2);
+    }
+  });
+  g.textAlign = 'left';
+  return hit ? `${hit.name}: ΔE ${hit.dE.toFixed(1)} (colour only ${hit.dC.toFixed(1)}) · true L*a*b* ${hit.ref.map((v) => v.toFixed(0)).join(' / ')} · photo ${hit.meas.map((v) => v.toFixed(0)).join(' / ')}` : null;
+}
+/** tone response: photo lightness against true lightness for the grey scale, with the 1:1 line */
+export function drawTone(cv, greys, hoverX = null) {
+  const { g, w, h } = fitCanvas(cv);
+  const pad = { l: 34, r: 8, t: 8, b: 22 };
+  const X = (v) => pad.l + (v / 100) * (w - pad.l - pad.r), Y = (v) => h - pad.b - (v / 100) * (h - pad.t - pad.b);
+  g.strokeStyle = css('--grid'); g.fillStyle = css('--mute'); g.lineWidth = 1; g.font = '11px "Barlow Semi Condensed", system-ui';
+  for (let v = 0; v <= 100; v += 25) { g.beginPath(); g.moveTo(pad.l, Y(v)); g.lineTo(w - pad.r, Y(v)); g.stroke(); g.fillText(String(v), 6, Y(v) + 4); if (v && v < 100) g.fillText(String(v), X(v) - 6, h - 6); }
+  g.textAlign = 'right'; g.fillText('true lightness L*', w - pad.r, h - 6); g.textAlign = 'left';
+  g.strokeStyle = css('--mute'); g.setLineDash([3, 3]); g.beginPath(); g.moveTo(X(0), Y(0)); g.lineTo(X(100), Y(100)); g.stroke(); g.setLineDash([]);
+  const pts = greys.filter(Boolean);
+  g.strokeStyle = css('--s1'); g.lineWidth = 2; g.beginPath();
+  pts.forEach((p) => g.lineTo(X(p.Lref), Y(p.Lmeas))); g.stroke();
+  let best = null;
+  for (const p of pts) {
+    g.fillStyle = css('--s1'); g.strokeStyle = css('--panel'); g.lineWidth = 2;
+    g.beginPath(); g.arc(X(p.Lref), Y(p.Lmeas), 4, 0, 7); g.fill(); g.stroke();
+    if (hoverX != null && (!best || Math.abs(X(p.Lref) - hoverX) < Math.abs(X(best.Lref) - hoverX))) best = p;
+  }
+  if (!best) return null;
+  return `Grey step ${best.i + 1} (reflects ${(best.R * 100).toFixed(best.R < 0.1 ? 1 : 0)}%): true L* ${best.Lref.toFixed(0)}, photo L* ${best.Lmeas.toFixed(0)}, signal-to-noise ${isFinite(best.snr) ? `${(20 * Math.log10(best.snr)).toFixed(0)} dB` : '∞'}`;
+}

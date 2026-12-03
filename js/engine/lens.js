@@ -532,19 +532,63 @@ export function axialRms(L, d, imageZ, lambdas, weights, p) {
   return w > 0 ? Math.sqrt(s / w) : Infinity;
 }
 
-/** Focus by moving the sensor to the best polychromatic RMS focus near the paraxial focus. */
-export function focusBest(L, d, lambdas = [470, 550, 630], weights = [0.6, 1, 0.6]) {
+/**
+ * Geometric on-axis MTF summed over frequencies `nus` (cycles/mm) for an image plane: a ring of pupil rays landing
+ * at radius h contributes J0(2πνh). Polychromatic, rings equally spaced in pupil area.
+ */
+export function axialMTF(L, d, imageZ, lambdas, weights, p, nus) {
+  p = p || paraxial(L);
+  const obj = objectPoint(L, 0, 0, d, p.epZ);
+  let s = 0, w = 0;
+  const nR = 16;
+  for (let li = 0; li < lambdas.length; li++) {
+    const nIdx = mediaIndices(L, lambdas[li]);
+    for (let i = 0; i < nR; i++) {
+      const rho = Math.sqrt((i + 0.5) / nR);
+      aimRay(RR, obj, rho * p.epR, 0, p.epZ);
+      if (!traceToImage(L, RR, nIdx, null, imageZ)) continue;
+      const h = Math.abs(RR[0]);
+      for (const nu of nus) s += weights[li] * besselJ0(2 * Math.PI * nu * h);
+      w += weights[li] * nus.length;
+    }
+  }
+  return w > 0 ? s / w : 0;
+}
+function besselJ0(x) {
+  const ax = Math.abs(x);
+  if (ax < 8) {
+    const y = x * x;
+    return (57568490574.0 + y * (-13362590354.0 + y * (651619640.7 + y * (-11214424.18 + y * (77392.33017 + y * -184.9052456))))) /
+      (57568490411.0 + y * (1029532985.0 + y * (9494680.718 + y * (59272.64853 + y * (267.8532712 + y)))));
+  }
+  const z = 8 / ax, y = z * z, xx = ax - 0.785398164;
+  const a = 1 + y * (-0.1098628627e-2 + y * (0.2734510407e-4 + y * (-0.2073370639e-5 + y * 0.2093887211e-6)));
+  const b = -0.1562499995e-1 + y * (0.1430488765e-3 + y * (-0.6911147651e-5 + y * (0.7621095161e-6 - y * 0.934935152e-7)));
+  return Math.sqrt(0.636619772 / ax) * (Math.cos(xx) * a - z * Math.sin(xx) * b);
+}
+
+/**
+ * Focus the way contrast-detect autofocus does: move the sensor to the plane of highest polychromatic contrast at
+ * fine detail (nus, cycles/mm: AF works at ~0.1-0.25 cycles per pixel). With no frequencies given, falls back to
+ * the smallest RMS spot. A coarse scan first, so a lens with strong spherical aberration finds its sharp core.
+ */
+export function focusBest(L, d, nus = null, lambdas = [470, 550, 630], weights = [0.6, 1, 0.6]) {
   focusAt(L, d);
   const p = paraxial(L);
   const z0 = L.imageZ;
   const span = Math.max(0.01, Math.abs(p.efl) * 0.03);
-  let a = z0 - span, b = z0 + span;
+  const cost = nus ? (z) => -axialMTF(L, d, z, lambdas, weights, p, nus) : (z) => axialRms(L, d, z, lambdas, weights, p);
+  // coarse scan
+  const nS = 48;
+  let bestZ = z0, bestF = cost(z0);
+  for (let i = 0; i <= nS; i++) { const z = z0 - span + (2 * span * i) / nS; const f = cost(z); if (f < bestF) { bestF = f; bestZ = z; } }
+  let a = bestZ - (2 * span) / nS, b = bestZ + (2 * span) / nS;
   const gr = (Math.sqrt(5) - 1) / 2;
   let c = b - gr * (b - a), e = a + gr * (b - a);
-  let fc = axialRms(L, d, c, lambdas, weights, p), fe = axialRms(L, d, e, lambdas, weights, p);
-  for (let it = 0; it < 40; it++) {
-    if (fc < fe) { b = e; e = c; fe = fc; c = b - gr * (b - a); fc = axialRms(L, d, c, lambdas, weights, p); }
-    else { a = c; c = e; fc = fe; e = a + gr * (b - a); fe = axialRms(L, d, e, lambdas, weights, p); }
+  let fc = cost(c), fe = cost(e);
+  for (let it = 0; it < 30; it++) {
+    if (fc < fe) { b = e; e = c; fe = fc; c = b - gr * (b - a); fc = cost(c); }
+    else { a = c; c = e; fc = fe; e = a + gr * (b - a); fe = cost(e); }
   }
   L.imageZ = 0.5 * (a + b);
   return L.imageZ;

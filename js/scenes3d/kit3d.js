@@ -1,6 +1,6 @@
 // 3D scene builder (main thread). Units: millimetres, world Y up. Photometric inputs (lumens, candela,
 // lux, cd/m²) are converted into absolute spectral radiance in tracer bins.
-import { emitterBins, binSum, M } from '../engine/bins.js';
+import { emitterBins, binSum, binMean, M } from '../engine/bins.js';
 import { ILLUMINANTS, srgbDecode, withLuminance } from '../engine/spectra.js';
 import { panelSpectra, LAYOUTS } from '../engine/display.js';
 import { draw, displayContent, rng } from '../scenes/kit.js';
@@ -38,6 +38,10 @@ export class Scene3D {
     if (typeof m.albedo === 'string') m.albedo = hex(m.albedo);
     if (typeof m.albedo2 === 'string') m.albedo2 = hex(m.albedo2);
     if (typeof m.tint === 'string') m.tint = hex(m.tint);
+    // spectral reflectance: a number (flat), 41 samples (380..780 nm) or a function of wavelength in nm
+    const spec = (r) => Array.from(binMean(typeof r === 'number' ? () => r : r));
+    if (m.reflectance !== undefined) { m.reflBins = spec(m.reflectance); delete m.reflectance; }
+    if (m.reflectance2 !== undefined) { m.refl2Bins = spec(m.reflectance2); delete m.reflectance2; }
     if (m.tex === undefined) m.tex = -1;
     this.materials.push(m);
     return this.materials.length - 1;
@@ -157,14 +161,15 @@ export class Scene3D {
     return m;
   }
 
-  view(name, pos, yaw, pitch = 0, opts = {}) { this.views.push({ name, pos, yaw, pitch, roll: opts.roll || 0, focus: opts.focus ?? null, efl: opts.efl ?? null }); }
+  /** opts.fit = { center, w, h, margin }: the camera backs off along its view direction until w × h mm fills the frame */
+  view(name, pos, yaw, pitch = 0, opts = {}) { this.views.push({ name, pos, yaw, pitch, roll: opts.roll || 0, focus: opts.focus ?? null, efl: opts.efl ?? null, fit: opts.fit || null }); }
 
   build() {
     return {
       type: '3d', id: this.id,
       key: `3d:${this.id}:${JSON.stringify(this.params)}:${Math.random().toString(36).slice(2, 8)}`,
       objects: this.objects, materials: this.materials, textures: this.textures, lights: this.lights,
-      sun: this.sun_, sky: this.sky_, views: this.views, notes: this.notes, depth: this.depth || 0,
+      sun: this.sun_, sky: this.sky_, views: this.views, notes: this.notes, depth: this.depth || 0, chart: this.chart || null,
       illum: this.illum || ILLUMINANTS.D65.spd,
     };
   }
