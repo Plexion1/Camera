@@ -46,6 +46,7 @@ select{min-height:40px;border-radius:8px;border:1px solid var(--line);background
 .seg button{border:0;background:none;color:#c9cbd0;padding:7px 11px;border-radius:7px;cursor:pointer;min-height:36px;font-size:14px}
 .seg button[aria-pressed=true]{background:#ecebe6;color:#111}
 .bar .sp{flex:1}
+.qsel{min-height:40px;background:#25282c;color:#eee;border-color:#3a3e44}
 .shutter{border:0;background:var(--accent);color:var(--accent-ink);font-weight:600;border-radius:999px;padding:0 20px;min-height:44px;font-size:16px;cursor:pointer;display:flex;align-items:center;gap:8px}
 .shutter::before{content:'';width:14px;height:14px;border-radius:50%;border:2px solid #fff}
 .shutter:disabled{opacity:.6}
@@ -104,5 +105,20 @@ table.info td:last-child{text-align:right;font-family:var(--num);font-size:14px;
   header .pick{flex:1 1 160px}
   .pad{grid-template-columns:repeat(3,34px)}.pad button{width:34px;height:34px}
 }
-@media (max-width:520px){.seg button{padding:6px 8px;font-size:13px}.shutter{padding:0 14px}.hud{font-size:12px}}
+@media (max-width:520px){
+  .bar{gap:6px;padding:6px 8px}
+  .seg{flex:1 1 100%;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
+  .seg button{padding:6px 9px;font-size:13px;white-space:nowrap;flex:none}
+  .ghost{padding:0 10px;font-size:13px;min-height:40px}
+  .bar #status{display:none}
+  .qsel{font-size:14px;padding:4px 6px}
+  .shutter{width:48px;height:48px;min-height:48px;padding:0;justify-content:center}
+  .shutter::before{width:30px;height:30px;border-width:3px}
+  .shutter .lbl{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .hud{font-size:11px;gap:4px;left:6px;right:6px;bottom:6px}.hud span{padding:2px 6px}
+  .hud .opt{display:none}
+  header h1{font-size:18px}
+  header .pick{flex:1 1 100%}
+  header{gap:6px 12px}
+}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}

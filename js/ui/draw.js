@@ -15,7 +15,13 @@ export function fitCanvas(cv, cssH) {
   g.clearRect(0, 0, w, h);
   return { g, w, h };
 }
-const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#888';
+// resolve a CSS custom property to a canvas-usable colour (light-dark() only resolves on a real `color`)
+let probe = null;
+const css = (name) => {
+  if (!probe) { probe = document.createElement('span'); probe.style.display = 'none'; document.body.append(probe); }
+  probe.style.color = `var(${name}, #888)`;
+  return getComputedStyle(probe).color || '#888';
+};
 
 function sag(s, r) {
   const c = s.r && isFinite(s.r) ? 1 / s.r : 0, k = s.k || 0;
@@ -109,7 +115,7 @@ export function drawSpectra(cv, cam, hoverX = null) {
   const X = (l) => pad.l + ((l - 380) / 400) * (w - pad.l - pad.r), Y = (v) => h - pad.b - v * (h - pad.t - pad.b);
   // wavelength strip
   for (let l = 380; l < 780; l += 2) { g.fillStyle = `rgb(${wavelengthColor(l).join(",")})`; g.fillRect(X(l), h - pad.b + 3, X(l + 2) - X(l) + 0.5, 5); }
-  g.strokeStyle = css('--grid'); g.lineWidth = 1; g.fillStyle = css('--mute'); g.font = '11px var(--num, system-ui)';
+  g.strokeStyle = css('--grid'); g.lineWidth = 1; g.fillStyle = css('--mute'); g.font = '11px "Barlow Semi Condensed", system-ui';
   for (let v = 0; v <= 1; v += 0.25) { g.beginPath(); g.moveTo(pad.l, Y(v)); g.lineTo(w - pad.r, Y(v)); g.stroke(); g.fillText(`${Math.round(v * 100)}%`, 2, Y(v) + 4); }
   for (const l of [400, 500, 600, 700]) g.fillText(`${l}`, X(l) - 10, h - 2);
   cam.channels.forEach((ch, c) => {
@@ -161,11 +167,11 @@ export function drawMTF(cv, mtf, nyq, hoverX = null) {
   const pad = { l: 34, r: 8, t: 8, b: 22 };
   const fMax = Math.min(mtf[mtf.length - 1][0], nyq * 1.5);
   const X = (f) => pad.l + (f / fMax) * (w - pad.l - pad.r), Y = (v) => h - pad.b - v * (h - pad.t - pad.b);
-  g.strokeStyle = css('--grid'); g.fillStyle = css('--mute'); g.lineWidth = 1; g.font = '11px system-ui';
+  g.strokeStyle = css('--grid'); g.fillStyle = css('--mute'); g.lineWidth = 1; g.font = '11px "Barlow Semi Condensed", system-ui';
   for (let v = 0; v <= 1; v += 0.25) { g.beginPath(); g.moveTo(pad.l, Y(v)); g.lineTo(w - pad.r, Y(v)); g.stroke(); g.fillText(`${Math.round(v * 100)}%`, 2, Y(v) + 4); }
   const step = fMax > 300 ? 100 : fMax > 120 ? 50 : 20;
-  for (let f = step; f < fMax; f += step) g.fillText(`${f}`, X(f) - 8, h - 6);
-  g.fillText('lp/mm', w - 40, h - 6);
+  for (let f = step; f < fMax; f += step) if (X(f) < w - pad.r - 84) g.fillText(`${f}`, X(f) - 8, h - 6);
+  g.textAlign = 'right'; g.fillText('line pairs/mm', w - pad.r, h - 6); g.textAlign = 'left';
   // Nyquist marker
   g.strokeStyle = css('--accent'); g.setLineDash([3, 3]); g.beginPath(); g.moveTo(X(nyq), pad.t); g.lineTo(X(nyq), h - pad.b); g.stroke(); g.setLineDash([]);
   g.fillStyle = css('--accent'); g.fillText('sensor limit', Math.min(w - 70, X(nyq) + 4), pad.t + 10);

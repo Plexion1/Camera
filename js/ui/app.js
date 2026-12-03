@@ -55,6 +55,9 @@ function applyPreset(id) {
   if (p.pinhole) { S.pinhole.f = S.efl; S.pinhole.D = +optimalPinhole(S.efl).toFixed(3); }
   S.protector = { type: p.protector || 'none', gap: 0.3, dirt: { smudge: 0, scratches: 0, dust: 0, smudgeAngle: 30, seed: 3, ...(p.dirt || {}) } };
   S.udc.panel = p.udc || null;
+  // phones and pinholes have a fixed round hole; interchangeable lenses have blades (cine lenses many, rounded)
+  const fixedHole = p.group === 'Phones' || p.group === 'Under-display cameras' || p.pinhole;
+  S.iris = { shape: 'blades', blades: 7, roundness: 0.3, rotation: 0, custom: S.iris.custom, ...(fixedHole ? { shape: 'circle' } : {}), ...(p.iris || {}) };
   S.isp.ltm = -1;
 }
 
@@ -210,8 +213,8 @@ function hud() {
   const N = S.pinhole.on ? S.pinhole.f / S.pinhole.D : S.N;
   const add = (t, cls) => H.append(el('span', { class: cls }, t));
   add(`${fmtShutter(ex.t)} · f/${fmt(N, 1)} · ISO ${ex.iso}`);
-  add(`${Math.round(info.eq35)} mm equiv.`);
-  if (R.calibration?.awb) add(`white balance ${Math.round(R.calibration.awb.cct)} K`);
+  add(`${Math.round(info.eq35)} mm equiv.`, 'opt');
+  if (R.calibration?.awb) add(`white balance ${Math.round(R.calibration.awb.cct)} K`, 'opt');
   const hd = R.post.stats.hdr;
   if (hd && hd.plan.length > 1) add(`HDR ${hd.plan.length} frames`);
   const clip = R.post.stats.clipFrac;
@@ -825,10 +828,10 @@ function build() {
   const crop = el('button', { class: 'ghost', id: 'crop', type: 'button', 'aria-pressed': 'false', onclick: () => toggleCrop(S.crop ? null : [S.focus.u, S.focus.v]) }, '100%');
   const autoB = el('button', { class: 'ghost', type: 'button', 'aria-pressed': String(S.auto), title: 'Re-render a preview whenever something changes' }, 'Live');
   autoB.addEventListener('click', () => { S.auto = !S.auto; autoB.setAttribute('aria-pressed', String(S.auto)); if (S.auto) changed(true); });
-  const qsel = el('select', { 'aria-label': 'Photo quality', style: 'min-height:40px;background:#25282c;color:#eee;border-color:#3a3e44' },
+  const qsel = el('select', { 'aria-label': 'Photo quality', class: 'qsel' },
     el('option', { value: 'draft' }, 'Draft'), el('option', { value: 'standard' }, 'Standard'), el('option', { value: 'high' }, 'High (slow)'));
   qsel.value = S.shotQ; qsel.addEventListener('change', () => { S.shotQ = qsel.value; });
-  const shoot = el('button', { class: 'shutter', id: 'shoot', type: 'button', onclick: () => render(S.shotQ) }, 'Take photo');
+  const shoot = el('button', { class: 'shutter', id: 'shoot', type: 'button', 'aria-label': 'Take photo', onclick: () => render(S.shotQ) }, el('span', { class: 'lbl' }, 'Take photo'));
   const bar = el('div', { class: 'bar' }, seg, cmp, crop, autoB, el('span', { class: 'sp' }), el('span', { id: 'status', class: 'tip', style: 'color:#aab' }), qsel, shoot);
   const leg = el('div', { class: 'bar', id: 'lumlegend', hidden: true }, el('span', { id: 'lumlo' }), el('div', { class: 'lumbar', style: `flex:1;background:linear-gradient(90deg,${[0, 0.25, 0.5, 0.75, 1].map((t) => `rgb(${D.ramp(t).map(Math.round).join(',')})`).join(',')})` }), el('span', { id: 'lumhi' }));
   const stagewrap = el('div', { class: 'stagewrap' }, viewer, bar, leg);
