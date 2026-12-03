@@ -307,12 +307,39 @@ export class Engine {
         const C = cam.channels.length, n = met.pw * met.ph;
         const lum = Array.from(met.rate).filter((v, i) => !met.isLight[i]).sort((a, b) => a - b);
         const lo = lum[Math.floor(lum.length * 0.05)] || 0, hi = lum[Math.floor(lum.length * 0.97)] || Infinity;
-        const avg = new Float64Array(C);
+        // per-pixel channel signals of the usable mid-tones
+        const px = [];
+        // sky is left out, as phone ISPs do with sky segmentation (it is the light source, not a surface lit by it)
+        const sky = (i) => met.depth && met.depth[i] >= 1e11;
+        let nSky = 0; for (let i = 0; i < n; i++) if (sky(i)) nSky++;
+        const useSky = nSky > 0.9 * n;
+        // how bright the scene is (median luminance of surfaces): > ~1000 cd/m² only happens in daylight
+        const ys = Array.from(met.Y).filter((_, i) => !met.isLight[i] && !sky(i)).sort((a, b) => a - b);
+        const yMed = ys.length ? ys[ys.length >> 1] : 0;
+        const daylight = 0.5 * Math.max(0, Math.min(1, (Math.log10(Math.max(yMed, 1e-6)) - 2) / 1.2));
+        // far brighter than the surfaces around them: screens, lamps, specular glints (they don't show the light falling on the scene)
+        const yCap = 6 * yMed;
         for (let i = 0; i < n; i++) {
-          if (met.isLight[i] || met.rate[i] < lo || met.rate[i] > hi) continue;
-          for (let c = 0; c < C; c++) { let v = 0; const W = met.Wc[c]; for (let m = 0; m < MB; m++) v += W[m] * met.spec[i * MB + m]; avg[c] += v; }
+          if (met.isLight[i] || met.rate[i] < lo || met.rate[i] > hi || (!useSky && sky(i)) || (yMed > 0 && !useSky && met.Y[i] > yCap)) continue;
+          const v = new Float64Array(C);
+          for (let c = 0; c < C; c++) { let s = 0; const W = met.Wc[c]; for (let m = 0; m < MB; m++) s += W[m] * met.spec[i * MB + m]; v[c] = s; }
+          px.push(v);
         }
-        const est = estimateIlluminant(cam.channels, cam.trans, Array.from(avg));
+        // grey world first, then (like camera AWB) only the pixels that look near-neutral under that estimate:
+        // a lawn or a blue sky says little about the light, grey gravel, concrete, clouds and bark say a lot
+        const lchr = (v) => { const l = Array.from(v, (x) => Math.log(Math.max(x, 1e-30))); const g = l.reduce((a, b) => a + b, 0) / l.length; return l.map((x) => x - g); };
+        const average = (keep) => { const a = new Float64Array(C); for (const v of keep) for (let c = 0; c < C; c++) a[c] += v[c]; return Array.from(a); };
+        let est = estimateIlluminant(cam.channels, cam.trans, average(px), { daylight });
+        if (C >= 3 && px.length > 50) {
+          for (let it = 0; it < 3; it++) {
+            const ref = lchr(cam.channels.map((ch) => { let s = 0; for (let i = 0; i < ch.S.length; i++) s += ch.S[i] * cam.trans[i] * est.spd[i] * (ch.unit ? ch.unit[i] : 1); return s; }));
+            const dist = px.map((v) => { const q = lchr(v); let d = 0; for (let c = 0; c < C; c++) d += (q[c] - ref[c]) ** 2; return Math.sqrt(d); });
+            let tau = 0.2, keep = [];
+            for (; tau < 1.6; tau *= 1.5) { keep = px.filter((_, i) => dist[i] < tau); if (keep.length >= Math.max(30, px.length * 0.08)) break; }
+            if (keep.length < 30) break;
+            est = estimateIlluminant(cam.channels, cam.trans, average(keep), { daylight });
+          }
+        }
         cal = calibrate(cam.channels, cam.trans, est.spd);
         cal.awb = { cct: est.cct, tint: est.tint };
         met.preview = xyzPreview(met.X, met.Y, met.Z, met.pw, met.ph, toXYZ(est.spd));

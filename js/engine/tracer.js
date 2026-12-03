@@ -56,6 +56,7 @@ export function loadScene3D(sc) {
   const lights = (sc.lights || []).map((l) => ({ ...l, L: Float64Array.from(l.L), Y: lumY(l.L) }));
   const sun = sc.sun ? { ...sc.sun, E: Float64Array.from(sc.sun.E), Ld: Float64Array.from(sc.sun.E).map((v) => v / (2 * Math.PI * (1 - sc.sun.cosR))), Y: lumY(sc.sun.E) } : null;
   const sky = sc.sky ? { zen: Float64Array.from(sc.sky.zen), hor: Float64Array.from(sc.sky.hor), gnd: Float64Array.from(sc.sky.gnd), k: sc.sky.k ?? 3 } : null;
+  if (sky && sc.sky.clouds) sky.cl = buildClouds(sc.sky.clouds, sun, sky);
   S = { key: sc.key, objs, mats, textures, lights, sun, sky, bvh: buildBVH(objs), lightObj: new Set(lights.map((l) => l.obj)) };
   return true;
 }
@@ -76,6 +77,7 @@ function prepMaterial(m) {
   const o = { ...m };
   // measured spectral reflectance (bins) wins over an RGB albedo
   o.refl = m.reflBins ? Float64Array.from(m.reflBins) : binsFromRGB(...(m.albedo || [0.5, 0.5, 0.5]), new Float64Array(M));
+  if (m.transBins) o.trans = Float64Array.from(m.transBins); // diffuse transmittance (thin leaves, paper, fabric)
   if (m.refl2Bins) o.refl2 = Float64Array.from(m.refl2Bins);
   else if (m.albedo2) o.refl2 = binsFromRGB(...m.albedo2, new Float64Array(M));
   if (m.kind === 'metal') { o.metalR = Float64Array.from(METALS[m.metal || 'silver']); if (m.tint) { const t = binsFromRGB(...m.tint, new Float64Array(M)); for (let k = 0; k < M; k++) o.metalR[k] *= t[k]; } }
@@ -89,22 +91,58 @@ function prepMaterial(m) {
 
 // ------------------------------------------------------------------------------------------ BVH
 function buildBVH(objs) {
+  // binned surface-area-heuristic build: big objects (ground planes, walls) stay near the root and clusters of
+  // small ones (leaf cards, books) get tight boxes, so rays visit few nodes
   const idx = objs.map((_, i) => i);
   const nodes = []; // {lo, hi, left, right, start, count}
   const order = [];
   const cen = objs.map((o) => [0, 1, 2].map((k) => 0.5 * (o.lo[k] + o.hi[k])));
+  const area = (lo, hi) => { const x = Math.max(0, hi[0] - lo[0]), y = Math.max(0, hi[1] - lo[1]), z = Math.max(0, hi[2] - lo[2]); return x * y + y * z + z * x; };
+  const NB = 16;
   function build(list) {
     const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
     for (const i of list) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], objs[i].lo[k]); hi[k] = Math.max(hi[k], objs[i].hi[k]); }
     const node = { lo, hi, left: -1, right: -1, start: 0, count: 0 };
     const ni = nodes.length; nodes.push(node);
-    if (list.length <= 3) { node.start = order.length; node.count = list.length; order.push(...list); return ni; }
+    const leaf = () => { node.start = order.length; node.count = list.length; order.push(...list); return ni; };
+    if (list.length <= 2) return leaf();
     const clo = [Infinity, Infinity, Infinity], chi = [-Infinity, -Infinity, -Infinity];
     for (const i of list) for (let k = 0; k < 3; k++) { clo[k] = Math.min(clo[k], cen[i][k]); chi[k] = Math.max(chi[k], cen[i][k]); }
-    let ax = 0; for (let k = 1; k < 3; k++) if (chi[k] - clo[k] > chi[ax] - clo[ax]) ax = k;
-    list.sort((a, b) => cen[a][ax] - cen[b][ax]);
-    const h = list.length >> 1;
-    node.left = build(list.slice(0, h)); node.right = build(list.slice(h));
+    let best = Infinity, bAx = -1, bSplit = 0;
+    for (let ax = 0; ax < 3; ax++) {
+      const ext = chi[ax] - clo[ax];
+      if (ext <= 1e-9) continue;
+      const cnt = new Int32Array(NB), blo = [], bhi = [];
+      for (let b = 0; b < NB; b++) { blo.push([Infinity, Infinity, Infinity]); bhi.push([-Infinity, -Infinity, -Infinity]); }
+      for (const i of list) {
+        const b = Math.min(NB - 1, Math.floor(((cen[i][ax] - clo[ax]) / ext) * NB));
+        cnt[b]++;
+        for (let k = 0; k < 3; k++) { blo[b][k] = Math.min(blo[b][k], objs[i].lo[k]); bhi[b][k] = Math.max(bhi[b][k], objs[i].hi[k]); }
+      }
+      // sweep: areas of everything left / right of each bin boundary
+      const aL = new Float64Array(NB), nL = new Int32Array(NB);
+      let l = [Infinity, Infinity, Infinity], h = [-Infinity, -Infinity, -Infinity], n = 0;
+      for (let b = 0; b < NB - 1; b++) { n += cnt[b]; for (let k = 0; k < 3; k++) { l[k] = Math.min(l[k], blo[b][k]); h[k] = Math.max(h[k], bhi[b][k]); } aL[b] = n ? area(l, h) : 0; nL[b] = n; }
+      l = [Infinity, Infinity, Infinity]; h = [-Infinity, -Infinity, -Infinity]; n = 0;
+      for (let b = NB - 1; b > 0; b--) {
+        n += cnt[b]; for (let k = 0; k < 3; k++) { l[k] = Math.min(l[k], blo[b][k]); h[k] = Math.max(h[k], bhi[b][k]); }
+        const c = nL[b - 1] * aL[b - 1] + n * (n ? area(l, h) : 0);
+        if (nL[b - 1] && n && c < best) { best = c; bAx = ax; bSplit = b; }
+      }
+    }
+    const pa = area(lo, hi);
+    if (bAx < 0 || (list.length <= 4 && best >= list.length * pa)) {
+      if (list.length <= 4) return leaf();
+      // degenerate centroids: fall back to a median split
+      list.sort((a2, b2) => cen[a2][0] - cen[b2][0]);
+      const m = list.length >> 1;
+      node.left = build(list.slice(0, m)); node.right = build(list.slice(m));
+      return ni;
+    }
+    const ext = chi[bAx] - clo[bAx];
+    const L = [], R = [];
+    for (const i of list) (Math.min(NB - 1, Math.floor(((cen[i][bAx] - clo[bAx]) / ext) * NB)) < bSplit ? L : R).push(i);
+    node.left = build(L); node.right = build(R);
     return ni;
   }
   if (idx.length) build(idx);
@@ -117,7 +155,7 @@ function buildBVH(objs) {
 // ------------------------------------------------------------------------------------------ intersection
 // Hit record (module-level scratch)
 const H = { t: 0, ob: null, lx: 0, ly: 0, lz: 0, face: 0, nx: 0, ny: 0, nz: 0, px: 0, py: 0, pz: 0 };
-const STACK = new Int32Array(128);
+const STACK = new Int32Array(256), STACKT = new Float64Array(256);
 
 function hitObject(ob, ox, oy, oz, dx, dy, dz, tmin, tmax, rec) {
   const I = ob.I;
@@ -135,12 +173,12 @@ function hitObject(ob, ox, oy, oz, dx, dy, dz, tmin, tmax, rec) {
       if (t0 <= tmin || t0 >= tmax) return false;
       t = t0; break;
     }
-    case 1: { // box [-1,1]^3
+    case 1: { // box [-1,1]^3 (slabs, no allocation)
       let t0 = -Infinity, t1 = Infinity, f0 = 0, f1 = 0;
-      const P = [px, py, pz], Q = [qx, qy, qz];
       for (let k = 0; k < 3; k++) {
-        if (Math.abs(Q[k]) < 1e-15) { if (P[k] < -1 || P[k] > 1) return false; continue; }
-        let ta = (-1 - P[k]) / Q[k], tb = (1 - P[k]) / Q[k];
+        const Pk = k === 0 ? px : k === 1 ? py : pz, Qk = k === 0 ? qx : k === 1 ? qy : qz;
+        if (Math.abs(Qk) < 1e-15) { if (Pk < -1 || Pk > 1) return false; continue; }
+        let ta = (-1 - Pk) / Qk, tb = (1 - Pk) / Qk;
         let fa = -(k + 1), fb = k + 1;
         if (ta > tb) { const x = ta; ta = tb; tb = x; const y = fa; fa = fb; fb = y; }
         if (ta > t0) { t0 = ta; f0 = fa; }
@@ -164,13 +202,14 @@ function hitObject(ob, ox, oy, oz, dx, dy, dz, tmin, tmax, rec) {
         const disc = b * b - a * c;
         if (disc >= 0) {
           const s = Math.sqrt(disc);
-          for (const tt of [(-b - s) / a, (-b + s) / a]) {
+          for (let r = 0; r < 2; r++) {
+            const tt = (-b + (r ? s : -s)) / a;
             if (tt > tmin && tt < Math.min(t, tmax)) { const z = pz + tt * qz; if (z >= -1 && z <= 1) { t = tt; face = 0; break; } }
           }
         }
       }
       if (ob.caps && Math.abs(qz) > 1e-15) {
-        for (const zc of [-1, 1]) {
+        for (let zc = -1; zc <= 1; zc += 2) {
           const tt = (zc - pz) / qz;
           if (tt > tmin && tt < Math.min(t, tmax)) { const x = px + tt * qx, y = py + tt * qy; if (x * x + y * y <= 1) { t = tt; face = zc; } }
         }
@@ -185,6 +224,16 @@ function hitObject(ob, ox, oy, oz, dx, dy, dz, tmin, tmax, rec) {
   return true;
 }
 
+/** entry distance of a ray into box o (Infinity if missed or beyond tmax) */
+function boxEntry(B, o, ox, oy, oz, ix, iy, iz, tmax) {
+  let t0 = (B[o] - ox) * ix, t1 = (B[o + 3] - ox) * ix;
+  let tmin = Math.min(t0, t1), tmx = Math.max(t0, t1);
+  t0 = (B[o + 1] - oy) * iy; t1 = (B[o + 4] - oy) * iy;
+  tmin = Math.max(tmin, Math.min(t0, t1)); tmx = Math.min(tmx, Math.max(t0, t1));
+  t0 = (B[o + 2] - oz) * iz; t1 = (B[o + 5] - oz) * iz;
+  tmin = Math.max(tmin, Math.min(t0, t1)); tmx = Math.min(tmx, Math.max(t0, t1));
+  return tmx >= Math.max(tmin, 0) && tmin < tmax ? Math.max(tmin, 0) : Infinity;
+}
 function boxHit(B, o, ox, oy, oz, ix, iy, iz, tmax) {
   let t0 = (B[o] - ox) * ix, t1 = (B[o + 3] - ox) * ix;
   let tmin = Math.min(t0, t1), tmx = Math.max(t0, t1);
@@ -201,18 +250,26 @@ function intersect(ox, oy, oz, dx, dy, dz, tmax = Infinity, skip = -1) {
   if (!bv.n) return false;
   const ix = 1 / dx, iy = 1 / dy, iz = 1 / dz;
   let best = tmax, found = false, top = 0;
-  STACK[top++] = 0;
+  if (boxEntry(bv.B, 0, ox, oy, oz, ix, iy, iz, best) === Infinity) return false;
+  STACK[top] = 0; STACKT[top++] = 0;
   const tmp = TMP;
   while (top) {
-    const ni = STACK[--top];
-    if (!boxHit(bv.B, 6 * ni, ox, oy, oz, ix, iy, iz, best)) continue;
+    --top;
+    const ni = STACK[top];
+    if (STACKT[top] >= best) continue; // a closer hit was found after this node was queued
     if (bv.L[ni] < 0) {
       for (let k = bv.ST[ni], e = k + bv.CT[ni]; k < e; k++) {
         const ob = S.objs[bv.order[k]];
         if (ob.idx === skip || ob.invisible) continue;
         if (hitObject(ob, ox, oy, oz, dx, dy, dz, EPS * 1e-3, best, tmp)) { best = tmp.t; found = true; copyHit(tmp, H); }
       }
-    } else { STACK[top++] = bv.L[ni]; STACK[top++] = bv.R[ni]; }
+    } else {
+      // visit the nearer child first
+      const a = bv.L[ni], b = bv.R[ni];
+      const ta = boxEntry(bv.B, 6 * a, ox, oy, oz, ix, iy, iz, best), tb = boxEntry(bv.B, 6 * b, ox, oy, oz, ix, iy, iz, best);
+      if (ta <= tb) { if (tb < Infinity) { STACK[top] = b; STACKT[top++] = tb; } if (ta < Infinity) { STACK[top] = a; STACKT[top++] = ta; } }
+      else { if (ta < Infinity) { STACK[top] = a; STACKT[top++] = ta; } STACK[top] = b; STACKT[top++] = tb; }
+    }
   }
   if (found) finishHit(ox, oy, oz, dx, dy, dz);
   return found;
@@ -469,12 +526,94 @@ function contentIntegral(sat, x0, x1, y0, y1) {
 }
 
 // ------------------------------------------------------------------------------------------ sky & lights
+// ------------------------------------------------------------------------------------------ clouds
+// A layer of cumulus at height H: optical depth from a tileable fBm field. Each cloud pixel is a slab lit by the
+// actual sun (its spectrum and direction) and the sky: diffuse transmission through the base (two-stream,
+// T = 1/(1 + 0.75·τ·(1−g))), reflection from sunlit sides, and Henyey–Greenstein forward scattering that makes
+// thin edges near the sun glow (silver linings). Far clouds fade into the horizon haze.
+function buildClouds(o, sun, sky) {
+  const N = 512, g = new Float32Array(N * N), R = rng32(o.seed ?? 7);
+  const oct = [[4, 1], [8, 0.5], [16, 0.28], [32, 0.15], [64, 0.08]];
+  for (const [f, a] of oct) {
+    const L = new Float32Array(f * f); for (let i = 0; i < L.length; i++) L[i] = R();
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      const u = (x / N) * f, v = (y / N) * f, i0 = Math.floor(u), j0 = Math.floor(v);
+      let tx = u - i0, ty = v - j0; tx = tx * tx * (3 - 2 * tx); ty = ty * ty * (3 - 2 * ty);
+      const i1 = (i0 + 1) % f, j1 = (j0 + 1) % f;
+      const val = L[j0 * f + i0] * (1 - tx) * (1 - ty) + L[j0 * f + i1] * tx * (1 - ty) + L[j1 * f + i0] * (1 - tx) * ty + L[j1 * f + i1] * tx * ty;
+      g[y * N + x] += a * val;
+    }
+  }
+  let lo = Infinity, hi = -Infinity; for (const v of g) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+  for (let i = 0; i < g.length; i++) g[i] = (g[i] - lo) / (hi - lo);
+  // threshold so that `cover` of the sky is cloud
+  const sorted = Float32Array.from(g).sort();
+  const cover = Math.min(0.95, Math.max(0.02, o.cover ?? 0.3));
+  const thr = sorted[Math.floor((1 - cover) * (sorted.length - 1))];
+  const cl = { g, N, tile: o.tile ?? 14e6, H: o.height ?? 1.6e6, thr, soft: (1 - thr) * 0.55, tau: o.tau ?? 40, ox: 0, oz: 0, fade: o.fade ?? 30e6,
+    sunE: sun ? sun.E : null, sunDir: sun ? sun.dir : [0, 1, 0], amb: new Float64Array(M) };
+  for (let m = 0; m < M; m++) cl.amb[m] = 0.5 * (sky.zen[m] + sky.hor[m]);
+  // the sun is in a gap (the scene's direct sunlight assumes a clear line of sight)
+  if (sun && sun.dir[1] > 0.01) {
+    for (let k = 0; k < 400; k++) {
+      let worst = 0;
+      for (let a = 0; a < 9; a++) {
+        const e = a ? 0.03 : 0, ph = a * 0.785;
+        const dx = sun.dir[0] + e * Math.cos(ph), dy = Math.max(0.01, sun.dir[1] + e * Math.sin(ph)), dz = sun.dir[2] - e * Math.cos(ph) * 0.5;
+        worst = Math.max(worst, cloudTau(cl, dx, dy, dz));
+      }
+      if (worst <= 0) break;
+      cl.ox = R() * cl.tile; cl.oz = R() * cl.tile;
+    }
+  }
+  return cl;
+}
+function rng32(seed) { let a = seed >>> 0; return () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+function cloudField(cl, X, Z) {
+  const N = cl.N, u = (((X / cl.tile) % 1) + 1) % 1 * N, v = (((Z / cl.tile) % 1) + 1) % 1 * N;
+  const i0 = Math.floor(u), j0 = Math.floor(v), tx = u - i0, ty = v - j0, i1 = (i0 + 1) % N, j1 = (j0 + 1) % N, g = cl.g;
+  return g[j0 * N + i0] * (1 - tx) * (1 - ty) + g[j0 * N + i1] * tx * (1 - ty) + g[j1 * N + i0] * (1 - tx) * ty + g[j1 * N + i1] * tx * ty;
+}
+/** vertical optical depth of the cloud layer along a ray direction (0 = clear) */
+function cloudTau(cl, dx, dy, dz) {
+  if (dy <= 0.004) return 0;
+  const s = cl.H / dy, X = dx * s + cl.ox, Z = dz * s + cl.oz;
+  // fine detail: the same field 9× smaller, so edges stay ragged when zoomed in
+  const f = cloudField(cl, X, Z) + 0.12 * (cloudField(cl, X * 9.13 + 1e6, Z * 9.13) - 0.5);
+  const d = (f - cl.thr) / cl.soft;
+  return d <= 0 ? 0 : cl.tau * Math.min(1, d) * Math.min(1, d);
+}
+const CLOUD_G = 0.75;
+function cloudOver(cl, dx, dy, dz, out) {
+  const tau = cloudTau(cl, dx, dy, dz);
+  if (tau <= 0) return;
+  const s = cl.H / dy;
+  const mu = Math.max(0.05, dy);
+  const alpha = (1 - Math.exp(-tau / mu)) * Math.exp(-s / cl.fade); // opacity (far clouds sink into the haze)
+  if (alpha <= 1e-4) return;
+  const sd = cl.sunDir, mu0 = Math.max(0, sd[1]);
+  const cosT = dx * sd[0] + dy * sd[1] + dz * sd[2];
+  const T = 1 / (1 + 0.75 * tau * (1 - CLOUD_G)); // diffuse transmission of the slab
+  // seen from below (base: transmitted sunlight) vs. near the horizon (sides: reflected sunlight, if facing the sun)
+  const side = Math.exp(-dy / 0.12);
+  const base = T * mu0, lit = (1 - T) * Math.max(0.06, 0.5 - 0.5 * cosT);
+  const hg = (1 - CLOUD_G * CLOUD_G) / Math.pow(1 + CLOUD_G * CLOUD_G - 2 * CLOUD_G * cosT, 1.5); // HG phase × 4π
+  const fwd = (hg / (4 * Math.PI)) * Math.exp(-0.35 * tau) * Math.PI; // single scattering, thin parts only (×π: in E/π units)
+  const kSun = ((1 - side) * base + side * lit + fwd) / Math.PI;
+  const E = cl.sunE;
+  for (let m = 0; m < M; m++) {
+    const Lc = (E ? E[m] * kSun : 0) + cl.amb[m] * (0.35 + 0.45 * T);
+    out[m] = out[m] * (1 - alpha) + Lc * alpha;
+  }
+}
+
 function skyRadiance(dx, dy, dz, out, withSun) {
   out.fill(0);
   const sk = S.sky;
   if (sk) {
     if (dy >= 0) { const t = Math.pow(1 - dy, sk.k); for (let m = 0; m < M; m++) out[m] = sk.zen[m] * (1 - t) + sk.hor[m] * t; }
     else { const t = Math.min(1, -dy * 8); for (let m = 0; m < M; m++) out[m] = sk.hor[m] * (1 - t) + sk.gnd[m] * t; }
+    if (sk.cl && dy > 0.004) cloudOver(sk.cl, dx, dy, dz, out);
   }
   const sun = S.sun;
   if (withSun && sun && dx * sun.dir[0] + dy * sun.dir[1] + dz * sun.dir[2] >= sun.cosR) for (let m = 0; m < M; m++) out[m] += sun.Ld[m];
@@ -500,14 +639,14 @@ export function cutFactor(p, sy) {
 /** transmittance along a shadow ray (glass passes, meshes/cut-outs partially); 0 if blocked */
 function shadowT(ox, oy, oz, dx, dy, dz, tmax, skipObj, Tout) {
   let tr = 1, oX = ox, oY = oy, oZ = oz, left = tmax;
-  for (let it = 0; it < 8; it++) {
+  for (let it = 0; it < 24; it++) {
     if (!intersect(oX, oY, oZ, dx, dy, dz, left, skipObj)) return tr;
     const m = H.ob.m;
     if (H.ob.idx === skipObj) return tr;
     if (H.ob.noShadow) { /* pass */ }
     else if (m.kind === 'glass') { tr *= m.shadowT ?? 0.9; if (Tout && m.absorb) for (let k = 0; k < M; k++) Tout[k] *= m.absorb[k]; }
     else if (m.pattern && m.pattern.see) { planarCoords(); tr *= 1 - patternCover(m.pattern, P.a, P.b, 0, 0); }
-    else if (m.alphaTex) { planarCoords(); texFetch(m.tex, P.u * (m.rep ? m.rep[0] : 1), P.v * (m.rep ? m.rep[1] : 1), 0, 0, T4); tr *= 1 - T4[3]; }
+    else if (m.alphaTex) { planarCoords(); const rp = H.ob.rep || m.rep; texFetch(m.tex, P.u * (rp ? rp[0] : 1), P.v * (rp ? rp[1] : 1), 0, 0, T4); tr *= 1 - T4[3]; }
     else return 0;
     if (tr < 1e-4) return 0;
     oX = H.px + dx * EPS; oY = H.py + dy * EPS; oZ = H.pz + dz * EPS; left -= H.t + EPS;
@@ -517,7 +656,7 @@ function shadowT(ox, oy, oz, dx, dy, dz, tmax, skipObj, Tout) {
 }
 
 // shading context (per sub-sample), set by the caller
-const CTX = { curW: 1, rrc: 0, rr: false, rowFactor: null, row: 0, nShadow: 8, nRect: 2, jit: [0.5, 0.5], seed: 0, gather: null, quality: 1, thru: 0 };
+const CTX = { alphaN: 0, curW: 1, rrc: 0, rr: false, rowFactor: null, row: 0, nShadow: 8, nRect: 2, jit: [0.5, 0.5], seed: 0, gather: null, quality: 1, thru: 0 };
 const LCAND = []; // light ranking scratch
 
 /** Direct illumination (diffuse, ρ/π·E) and GGX coat highlights at the current hit, added to out (radiance bins). */
@@ -660,7 +799,7 @@ const ALB = new Float64Array(M), ALB2 = new Float64Array(M), DRV = new Float64Ar
  */
 function surface(m, vdx, vdy, vdz, emit, wantCov) {
   let cov = 1;
-  const rep = m.rep || [1, 1];
+  const rep = H.ob.rep || m.rep || [1, 1]; // an object may scale its material's texture (e.g. leaf shells of any size)
   // albedo
   if (m.kind === 'diffuse' || m.kind === 'display') {
     if (typeof m.tex === 'number' && m.tex >= 0) {
@@ -671,6 +810,12 @@ function surface(m, vdx, vdy, vdz, emit, wantCov) {
       binsFromRGB(T4[0] * ia * (m.texGain ?? 1), T4[1] * ia * (m.texGain ?? 1), T4[2] * ia * (m.texGain ?? 1), ALB);
       if (m.tint) for (let k = 0; k < M; k++) ALB[k] *= m.refl[k];
     } else ALB.set(m.refl);
+    if (typeof m.tex2 === 'number' && m.tex2 >= 0) {
+      const r2 = m.rep2 || [1, 1];
+      texFetch(m.tex2, P.u * r2[0], P.v * r2[1], (FP.wa / (2 * P.ha)) * r2[0], (FP.wb / (2 * P.hb)) * r2[1], T4);
+      binsFromRGB(T4[0], T4[1], T4[2], ALB2);
+      for (let k = 0; k < M; k++) ALB[k] *= ALB2[k];
+    }
     if (m.pattern) {
       const f = patternCover(m.pattern, P.a, P.b, FP.wa, FP.wb);
       if (m.pattern.see) cov *= f; // wires/threads are the only solid part
@@ -742,6 +887,15 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
   let nx = hnx, ny = hny, nz = hnz;
   const front = nx * dx + ny * dy + nz * dz < 0;
   if (!front && m.kind !== 'glass') { nx = -nx; ny = -ny; nz = -nz; }
+  if (m.leafy) {
+    // foliage: the shell only says where leaves are; each leaf has its own (random) orientation and is two-sided,
+    // so the normal is drawn per sample around the shell normal (averaged over a pixel's samples)
+    const hh = hash32(hash32(Math.floor(px * 1.7) ^ hash32(Math.floor(py * 1.9) ^ hash32(Math.floor(pz * 2.3)))) + Math.floor(CTX.jit[0] * 65536) * 31 + Math.floor(CTX.jit[1] * 65536));
+    const u = rnd(hh) * 2 - 1, ph = 2 * Math.PI * rnd(hh ^ 0x5bd1e995), sq = Math.sqrt(1 - u * u), k = m.leafy;
+    nx += k * sq * Math.cos(ph); ny += k * u; nz += k * sq * Math.sin(ph);
+    const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
+    if (nx * dx + ny * dy + nz * dz > 0) { nx = -nx; ny = -ny; nz = -nz; }
+  }
   const L2 = len + t, z = L2 * COS0;
   planarCoords();
   footprint(aux);
@@ -750,7 +904,11 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
   const isLightObj = S.lightObj.has(ob.idx);
   if (kind === 1 && isLightObj) { const L = take(); pushRec(z, L, false, 1); sp--; return; }
   const emit = take();
-  const cov = surface(m, vx, vy, vz, emit, true);
+  let cov = surface(m, vx, vy, vz, emit, true);
+  // cut-out foliage: the first leaf layer on a path is split exactly (clean edges); deeper layers pick leaf or gap
+  // at random with the right probability (same average, far fewer shading points inside a crown)
+  if (m.alphaTex && cov > 0 && cov < 1 && CTX.alphaN > 0) cov = rnd(hash32(Math.floor(px * 7.3) ^ hash32(Math.floor(pz * 5.1) + Math.floor(CTX.jit[0] * 1e6)))) < cov ? 1 : 0;
+  if (m.alphaTex) CTX.alphaN++;
   // partial coverage: what is behind continues straight on
   let cwS = cw, wS = wt;
   if (cov < 1) {
@@ -765,6 +923,7 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
     void sv;
     cwS = cw * cov;
     wS = take(); for (let k = 0; k < M; k++) wS[k] = wt[k] * cov;
+    if (cov < 1e-4) { sp -= 2; return; } // a gap: nothing here to shade (wS, emit)
   }
   const start = nRec;
   const Lsurf = take();
@@ -789,6 +948,8 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
     directLight(px, py, pz, nx, ny, nz, vx, vy, vz, refl, coat, rough, Ld, true, ob.idx);
     // indirect diffuse
     if (CTX.gather) CTX.gather(px, py, pz, nx, ny, nz, refl, Ld, depth, kind);
+    // thin translucent sheets (leaves): direct light reaching the far side is diffusely transmitted (τ/π·E)
+    if (m.trans && kind === 0 && CTX.curW > 0.1) directLight(px, py, pz, -nx, -ny, -nz, vx, vy, vz, m.trans, 0, 0, Ld, true, ob.idx);
     for (let k = 0; k < M; k++) Lsurf[k] += Ld[k] * wS[k];
     sp -= 2;
     // specular coat reflection (smooth: one mirror ray; rough: one GGX sample)
@@ -950,6 +1111,7 @@ function gatherAt(px, py, pz, nx, ny, nz, nRays, bounces, seed, out) {
     let ox = px + nx * EPS, oy = py + ny * EPS, oz = pz + nz * EPS;
     thr.fill(1);
     cnt++;
+    let passes = 0;
     for (let bnc = 0; bnc < bounces; bnc++) {
       CTX.jit = [rnd(h + 17 * bnc), rnd(h + 31 * bnc + 5)];
       if (!intersect(ox, oy, oz, dx, dy, dz)) {
@@ -971,7 +1133,11 @@ function gatherAt(px, py, pz, nx, ny, nz, nRays, bounces, seed, out) {
         for (let k = 0; k < M; k++) thr[k] *= m.metalR[k];
         ox = qx + hx * EPS; oy = qy + hy * EPS; oz = qz + hz * EPS; continue;
       }
-      const cov = surface(m, -dx, -dy, -dz, tmp, true);
+      let cov = surface(m, -dx, -dy, -dz, tmp, true);
+      if (m.alphaTex) {
+        if (rnd(h + 977 * bnc + 61 * passes) >= cov) { if (++passes < 24) bnc--; ox = qx + dx * EPS; oy = qy + dy * EPS; oz = qz + dz * EPS; continue; }
+        cov = 1;
+      }
       for (let k = 0; k < M; k++) out[k] += thr[k] * tmp[k] * cov;
       if (cov < 0.5 && m.pattern) { ox = qx + dx * EPS; oy = qy + dy * EPS; oz = qz + dz * EPS; continue; }
       // direct light at the secondary vertex
@@ -1174,7 +1340,7 @@ export function traceBlock(job, rowFactorFn) {
         ray(i + jx + 1 / SS, j + jy, dtmp); aux[0] = B.o[0]; aux[1] = B.o[1]; aux[2] = B.o[2]; aux[3] = dtmp[0]; aux[4] = dtmp[1]; aux[5] = dtmp[2];
         ray(i + jx, j + jy + 1 / SS, dtmp); aux[6] = B.o[0]; aux[7] = B.o[1]; aux[8] = B.o[2]; aux[9] = dtmp[0]; aux[10] = dtmp[1]; aux[11] = dtmp[2];
         COS0 = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
-        nRec = 0; sp = 0;
+        nRec = 0; sp = 0; CTX.alphaN = 0; CTX.alphaN = 0;
         traceRay(B.o[0], B.o[1], B.o[2], dx, dy, dz, aux, wt1, 0, 1 / SS2, 0, 0);
         // commit records: dithered depth binning
         const dither = (rnd(h + 3) + s / SS2) % 1;
@@ -1434,7 +1600,7 @@ export function traceMeter(job, rowFactorFn) {
       auxM[0] = auxM[6] = B.o[0]; auxM[1] = auxM[7] = B.o[1]; auxM[2] = auxM[8] = B.o[2];
       auxM[3] = da[0]; auxM[4] = da[1]; auxM[5] = da[2]; auxM[9] = db[0]; auxM[10] = db[1]; auxM[11] = db[2];
       COS0 = d[0] * B.f[0] + d[1] * B.f[1] + d[2] * B.f[2];
-      nRec = 0; sp = 0;
+      nRec = 0; sp = 0; CTX.alphaN = 0;
       CTX.jit = [rnd(hash32(i * 31 + j * 977)), rnd(hash32(i * 131 + j * 71))];
       traceRay(B.o[0], B.o[1], B.o[2], d[0], d[1], d[2], auxM, wt1, 0, 1, 0, 0);
       const o = (j - j0) * w + (i - i0);

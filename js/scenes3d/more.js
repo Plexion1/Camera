@@ -2,6 +2,7 @@
 // Everything is physical geometry, materials and calibrated light sources (lumens, candela, cd/m², lux);
 // glare, ghosts, moiré, bokeh and mirror tints are left to the ray tracer and the lens model.
 import { Scene3D, noiseTex, brickTex, facadeTex, woodTex, hex, rng } from './kit3d.js';
+import { SPEC, addTree, addBush, addHedge, addHouse, grassTex, patchTex, gravelTex, plasterTex, pavingTex, fbm, pixTex, facadeTex2 } from './nature.js';
 import { drawUI, drawPhoto, drawText } from '../scenes/art.js';
 import { makeCanvas } from '../scenes/kit.js';
 import { sample, planck } from '../engine/spectra.js';
@@ -69,16 +70,41 @@ function mannequin(S, x, hy, z, opts = {}) {
 }
 
 function car(S, x, z, color, dir = 1, opts = {}) {
-  const paint = S.mat({ albedo: color, coat: { ior: 1.5, rough: 0.04 } });
-  const glassDark = S.mat({ albedo: '#0b0d10', coat: { ior: 1.52, rough: 0.0 } });
-  const tyre = S.mat({ albedo: '#151515', coat: { ior: 1.5, rough: 0.6 } });
-  S.box([x, 560, z], [1800, 640, 4400], paint);
-  S.box([x, 1110, z - 150 * dir], [1600, 520, 2300], glassDark);
-  S.box([x, 1385, z - 150 * dir], [1500, 40, 2100], paint);
-  for (const sx of [-1, 1]) for (const sz of [-1, 1]) S.cyl([x + sx * 860, 330, z + sz * 1400], 330, 220, tyre, [90, 0, 0]);
-  // lamps: front at z - 2205*dir (car points toward -Z when dir = 1)
-  if (opts.headlights) for (const sx of [-1, 1]) S.lamp([x + sx * 640, 680, z - 2215 * dir], 55, { candela: 22000, spd: 'LED5000', prof: { dir: [0, -0.04, -dir], inner: 9, outer: 32, back: 0.003, cut: { deg: -0.6, soft: 0.6, leak: 0.025 } } });
-  if (opts.taillights) for (const sx of [-1, 1]) S.lamp([x + sx * 700, 760, z + 2215 * dir], 40, { candela: 80, spd: 'REDLED', prof: { dir: [0, 0, dir], inner: 30, outer: 70, back: 0.05 } });
+  // a hatchback/saloon: lower body, sloping bonnet, glass cabin with pillars and roof, wheels with alloy rims
+  const paint = S.mat({ albedo: color, coat: { ior: 1.5, rough: 0.03 } });
+  const glassDark = S.mat({ albedo: '#090b0d', coat: { ior: 1.52, rough: 0.0 } });
+  const tyre = S.mat({ albedo: '#141414', coat: { ior: 1.5, rough: 0.7 } });
+  const trim = S.mat({ albedo: '#1a1b1c', coat: { ior: 1.5, rough: 0.45 } });
+  const alloy = S.mat({ kind: 'metal', metal: 'aluminium', rough: 0.25 });
+  const zf = z - 2200 * dir, zr = z + 2200 * dir; // front, rear
+  S.box([x, 560, z], [1800, 520, 4400], paint);                                     // lower body (sills to waist)
+  S.box([x, 845, z - 1450 * dir], [1760, 70, 1500], paint, [0, -4 * dir, 0]);       // bonnet, sloping to the nose
+  S.box([x, 850, z + 1650 * dir], [1760, 80, 900], paint);                          // boot lid
+  S.box([x, 1070, z + 50 * dir], [1600, 420, 2250], glassDark);                     // greenhouse (glass)
+  S.box([x, 1300, z + 120 * dir], [1520, 50, 1800], paint);                         // roof
+  for (const sx of [-1, 1]) {
+    S.box([x + sx * 790, 1070, z - 1020 * dir], [30, 440, 120], paint, [0, 30 * dir, 0]); // A-pillar
+    S.box([x + sx * 790, 1070, z + 100 * dir], [30, 440, 110], paint);                    // B-pillar
+    S.box([x + sx * 790, 1070, z + 1120 * dir], [30, 440, 200], paint, [0, -28 * dir, 0]); // C-pillar
+    S.box([x + sx * 940, 930, z - 900 * dir], [90, 70, 160], paint);                  // mirror
+  }
+  for (const sz of [-1, 1]) {
+    S.box([x, 420, z + sz * 2220], [1820, 200, 110], trim);                           // bumpers
+    S.quad([x, 430, z + sz * 2280], [520, 115], S.mat({ albedo: '#e8e6dc' }), sz * dir < 0 ? null : [180, 0, 0]); // plate
+  }
+  for (const sx of [-1, 1]) {
+    S.box([x + sx * 640, 720, zf - 20 * dir], [380, 110, 40], S.mat({ albedo: '#c9ccd0', coat: { ior: 1.5, rough: 0.0 } })); // headlamp lens
+    S.box([x + sx * 700, 760, zr + 20 * dir], [300, 120, 40], S.mat({ albedo: '#5a0a0a', coat: { ior: 1.5, rough: 0.02 } }));  // tail lamp lens
+    for (const sz of [-1, 1]) {
+      const wz = z + sz * 1350;
+      S.cyl([x + sx * 830, 330, wz], 330, 210, tyre, [90, 0, 0]);
+      S.disk([x + sx * 937, 330, wz], 210, alloy, [sx * 90, 0, 0]);
+      S.box([x + sx * 860, 600, wz], [140, 80, 900], trim);                           // arch lip
+    }
+  }
+  // lamps: front at z − 2215·dir (car points toward −Z when dir = 1)
+  if (opts.headlights) for (const sx of [-1, 1]) S.lamp([x + sx * 640, 720, zf - 45 * dir], 55, { candela: 22000, spd: 'LED5000', prof: { dir: [0, -0.04, -dir], inner: 9, outer: 32, back: 0.003, cut: { deg: -0.6, soft: 0.6, leak: 0.025 } } });
+  if (opts.taillights) for (const sx of [-1, 1]) S.lamp([x + sx * 700, 760, zr + 45 * dir], 40, { candela: 80, spd: 'REDLED', prof: { dir: [0, 0, dir], inner: 30, outer: 70, back: 0.05 } });
 }
 
 function tree(S, x, z, h, R, leafMat, barkMat) {
@@ -105,37 +131,52 @@ export const MORE_SCENES = {
       const S = new Scene3D('street', p);
       if (p.time === 'blue') S.sky(9, 22, { spd: 'SKY', horSpd: 'D65', groundAlbedo: 0.08 });
       else S.sky(0.0015, 0.03, { spd: 'MOON', horSpd: 'HPS', groundAlbedo: 0.05 });
-      // road with lane markings: texture covers 8 m × 18 m
+      // road: asphalt (aggregate, patches, cracks) with lane markings; tyres polish/darken the wheel tracks
+      const af = fbm(256, 11, [[4, 1], [16, 0.5], [64, 0.35]]), ar = rng(12);
       const roadTex = S.tex((c, w, h) => {
-        const n = noiseTex(w, h, '#57544f', 26, 11, 1);
-        const id = new ImageData(new Uint8ClampedArray(n.data), w, h); c.putImageData(id, 0, 0);
-        c.fillStyle = '#d9d8d0';
+        const base = pixTex(w, h, (x, y) => { const v = 0.075 * (0.8 + 0.35 * af[(y % 256) * 256 + (x % 256)]) * (0.75 + 0.5 * ar()); return [v, v, v * 1.02]; });
+        c.putImageData(new ImageData(new Uint8ClampedArray(base.data), w, h), 0, 0);
+        c.fillStyle = 'rgba(28,28,28,0.5)'; for (let k = 0; k < 4; k++) c.fillRect(ar() * w * 0.8, ar() * h, 30 + ar() * 60, 40 + ar() * 120);
+        c.strokeStyle = 'rgba(10,10,10,0.7)'; c.lineWidth = 1; for (let k = 0; k < 6; k++) { let x = ar() * w, y = ar() * h; c.beginPath(); c.moveTo(x, y); for (let q = 0; q < 10; q++) { x += (ar() - 0.5) * 20; y += ar() * 30; c.lineTo(x, y); } c.stroke(); }
+        c.fillStyle = '#c9c7bd';
         c.fillRect(w * 0.03, 0, w * 0.015, h); c.fillRect(w * 0.955, 0, w * 0.015, h);
         c.fillRect(w * 0.4925, 0, w * 0.015, h / 3);
-      }, 256, 576);
-      const road = S.mat({ albedo: [1, 1, 1], tex: roadTex, rep: [1, 170000 / 18000], ...(p.wet ? { coat: { ior: 1.33, rough: 0.035 } } : {}) });
+      }, 512, 1152);
+      const tracks = S.tex(pixTex(64, 4, (x) => { const u = x / 64, lane = (v) => Math.exp(-0.5 * ((u - v) / 0.035) ** 2); const k = 1 - 0.22 * (lane(0.16) + lane(0.36) + lane(0.64) + lane(0.84)); return [k, k, k]; }));
+      const road = S.mat({ albedo: [1, 1, 1], tex: roadTex, rep: [1, 170000 / 18000], tex2: tracks, rep2: [1, 1], ...(p.wet ? { coat: { ior: 1.33, rough: 0.035 } } : { coat: { ior: 1.5, rough: 0.6 } }) });
       S.floor([0, 0, 65000], [8000, 170000], road);
       if (p.wet) {
         const pud = S.mat({ albedo: '#1d1d1f', coat: { ior: 1.33, rough: 0.002 } });
         const r = rng(4);
         for (let k = 0; k < 9; k++) S.floor([(r() - 0.5) * 6500, 2, 6000 + k * 7000 + r() * 3000], [900 + r() * 1800, 600 + r() * 2200], pud);
       }
-      const walk = S.mat({ albedo: [1, 1, 1], tex: S.tex(noiseTex(256, 256, '#8a8780', 22, 5, 2)), rep: [3, 60], ...(p.wet ? { coat: { ior: 1.33, rough: 0.12 } } : {}) });
-      for (const s of [-1, 1]) S.box([s * 5500, 75, 65000], [3000, 150, 170000], walk);
-      // buildings: facade boxes with lit windows
+      const walk = S.mat({ albedo: [1, 1, 1], tex: S.tex(pavingTex(7, 4)), tint: true, reflectance: SPEC.concrete, rep: [3000 / 1200, 170000 / 1200], tex2: S.tex(patchTex(14, { lo: 0.7, warm: 0 })), rep2: [1, 20], ...(p.wet ? { coat: { ior: 1.33, rough: 0.12 } } : {}) });
+      const kerb = S.mat({ albedo: [1, 1, 1], tex: S.tex(plasterTex(15, 0.25)), tint: true, reflectance: SPEC.stone, rep: [1, 400], ...(p.wet ? { coat: { ior: 1.33, rough: 0.1 } } : {}) });
+      for (const s of [-1, 1]) { S.box([s * 5600, 75, 65000], [2800, 150, 170000], walk); S.box([s * 4100, 75, 65000], [200, 150, 170000], kerb); }
+      // buildings: framed windows (some lit, some with curtains), floor ledges and a cornice
       const r = rng(21);
-      const walls = ['#6d665e', '#7b5d4c', '#5d6168', '#8c8172', '#4f4a46'];
+      const walls = ['#6d665e', '#7b5d4c', '#5d6168', '#8c8172', '#4f4a46', '#9a8a74'];
       for (const s of [-1, 1]) {
         let z = -12000;
         while (z < 145000) {
           const w = 12000 + r() * 14000, h = 9000 + r() * 16000;
-          const fz = facadeTex(Math.max(2, Math.round(w / 3400)), Math.max(2, Math.round(h / 3300)), Math.round(r() * 1e4), p.time === 'blue' ? 0.45 : 0.4, walls[Math.floor(r() * walls.length)]);
+          const cols = Math.max(2, Math.round(w / 3400)), rows = Math.max(2, Math.round(h / 3300)), fl = h / rows;
+          const fz = facadeTex2(cols, rows, Math.round(r() * 1e4), p.time === 'blue' ? 0.45 : 0.4, walls[Math.floor(r() * walls.length)]);
           const m = S.mat({ albedo: [1, 1, 1], tex: S.tex(fz.albedo), emit: S.emitBins('LED2700', 45), emitTex: S.tex(fz.emit) });
+          const fx = s * 7000;
           S.box([s * (7000 + 6000), h / 2, z + w / 2], [12000, h, w - 600], m);
+          const ledge = S.mat({ albedo: '#a59c8c' });
+          for (let k = 1; k < rows; k++) S.box([fx - s * 50, k * fl, z + w / 2], [100, 120, w - 600], ledge);
+          S.box([fx - s * 180, h - 200, z + w / 2], [360, 400, w - 400], ledge);
           z += w;
         }
       }
       S.box([0, 10000, 152000], [30000, 20000, 6000], S.mat({ albedo: [1, 1, 1], tex: S.tex(facadeTex(9, 6, 77, 0.5).albedo), emit: S.emitBins('LED4000', 40), emitTex: S.tex(facadeTex(9, 6, 77, 0.5).emit) }));
+      // street trees in pits along the kerb, between the lamps
+      for (const [s, zt] of [[1, 15000], [-1, 31000], [1, 46000], [-1, 61000], [1, 76000], [-1, 91000]]) {
+        addTree(S, s * 4800, zt, { h: 7000, R: 2200, y0: 150, seed: Math.round(zt / 100), cards: 110, card: 900 });
+        S.box([s * 4800, 152, zt], [1200, 4, 1200], S.mat({ albedo: '#202020', pattern: { type: 'mesh', pitch: 40, wire: 8 }, albedo2: '#3a3836' }));
+      }
       // shop fronts (backlit interiors)
       const shop = S.tex((c, w, h) => {
         c.fillStyle = '#c9b48f'; c.fillRect(0, 0, w, h);
@@ -406,29 +447,70 @@ export const MORE_SCENES = {
     name: 'Sunny park (trees, pond, chain-link fence, sun in frame)',
     params: {
       sun: { type: 'select', label: 'Sun', options: { high: 'High, behind you', low: 'Low, in front (in the frame)', golden: 'Golden hour, from the side' }, value: 'low' },
+      clouds: { type: 'select', label: 'Clouds', options: { none: 'Clear sky', few: 'A few clouds', some: 'Scattered clouds', many: 'Mostly cloudy' }, value: 'some' },
       fence: { type: 'bool', label: 'Chain-link fence', value: true },
     },
     build(p) {
       const S = new Scene3D('park', p);
       const sp = { high: [55, 170, 100000, 'SUN', [5500, 9500, 'SKY']], low: [14, 8, 70000, 'SUN', [3500, 9000, 'SKY']], golden: [5, 70, 25000, 'HALOGEN', [1500, 4500, 'D65']] }[p.sun] || [14, 8, 70000, 'SUN', [3500, 9000, 'SKY']];
       S.sun(sp[0], sp[1], sp[2], sp[3]);
-      S.sky(sp[4][0], sp[4][1], { sunLux: sp[2], groundAlbedo: 0.15, spd: sp[4][2], horSpd: p.sun === 'golden' ? 'HALOGEN' : sp[4][2] });
-      const grass = S.mat({ albedo: '#4f7a2e', tex: S.tex(noiseTex(256, 256, '#ffffff', 70, 3, 2)), tint: true, rep: [150, 150] });
-      S.floor([0, 0, 60000], [300000, 300000], grass);
-      S.floor([2500, 2, 40000], [2600, 120000], S.mat({ albedo: [1, 1, 1], tex: S.tex(noiseTex(256, 256, '#b3a58a', 50, 6, 1)), rep: [2, 90] }));
-      // pond (water slab: refraction, Fresnel reflection, green-brown absorption)
+      const cover = { none: 0, few: 0.12, some: 0.3, many: 0.6 }[p.clouds] ?? 0.3;
+      S.sky(sp[4][0], sp[4][1], { sunLux: sp[2], groundAlbedo: 0.15, spd: sp[4][2], horSpd: p.sun === 'golden' ? 'HALOGEN' : sp[4][2], clouds: cover ? { cover, seed: 5, height: 1.5e6 } : null });
+      // lawn: blades (0.6 m tile) × large patches (30 m tile) × the spectral reflectance of grass
+      const lawnTex = S.tex(grassTex(2)), lawnPatch = S.tex(patchTex(3, { lo: 0.62, warm: 0.35 }));
+      const lawn = (x0, x1, z0, z1) => S.floor([(x0 + x1) / 2, 0, (z0 + z1) / 2], [x1 - x0, z1 - z0], S.mat({ albedo: [1, 1, 1], tex: lawnTex, tint: true, reflectance: SPEC.grass, rep: [(x1 - x0) / 600, (z1 - z0) / 600], tex2: lawnPatch, rep2: [(x1 - x0) / 30000, (z1 - z0) / 30000] }));
+      // the pond is a hole in the lawn (x −15…−3 m, z 25.5…34.5 m)
+      const PX0 = -15000, PX1 = -3000, PZ0 = 25500, PZ1 = 34500;
+      lawn(-150000, PX0, -90000, 210000); lawn(PX1, 150000, -90000, 210000); lawn(PX0, PX1, -90000, PZ0); lawn(PX0, PX1, PZ1, 210000);
+      // gravel path with soil edges
+      S.floor([2500, 3, 40000], [2600, 120000], S.mat({ albedo: [1, 1, 1], tex: S.tex(gravelTex(5)), tint: true, reflectance: SPEC.gravel, rep: [2600 / 700, 120000 / 700], tex2: S.tex(patchTex(8, { lo: 0.8, warm: 0 })), rep2: [1, 12] }));
+      for (const s of [-1, 1]) S.floor([2500 + s * 1350, 2, 40000], [120, 120000], S.mat({ reflectance: SPEC.soil }));
+      // pond: muddy bed 0.7 m down, water to just below the bank, a rim of stones, reeds
+      const mud = S.mat({ albedo: [1, 1, 1], tex: S.tex(patchTex(12, { lo: 0.5, warm: 0 })), tint: true, reflectance: (l) => SPEC.soil(l) * 0.6, rep: [3, 3] });
+      S.floor([(PX0 + PX1) / 2, -700, (PZ0 + PZ1) / 2], [PX1 - PX0, PZ1 - PZ0], mud);
+      S.box([PX0 - 50, -350, (PZ0 + PZ1) / 2], [100, 700, PZ1 - PZ0], mud); S.box([PX1 + 50, -350, (PZ0 + PZ1) / 2], [100, 700, PZ1 - PZ0], mud);
+      S.box([(PX0 + PX1) / 2, -350, PZ0 - 50], [PX1 - PX0 + 200, 700, 100], mud); S.box([(PX0 + PX1) / 2, -350, PZ1 + 50], [PX1 - PX0 + 200, 700, 100], mud);
       const water = binsOf((l) => Math.exp(-(0.0012 + 0.006 * Math.max(0, (l - 560) / 200) + 0.004 * Math.max(0, (480 - l) / 100))));
-      S.box([-9000, -90, 30000], [12000, 200, 9000], S.mat({ kind: 'glass', ior: 1.333, absorb: water, shadowT: 0.95 }));
-      const leaf = S.mat({ albedo: '#3a6a28' }), leaf2 = S.mat({ albedo: '#55792c' }), bark = S.mat({ albedo: '#5a4330' });
+      S.box([(PX0 + PX1) / 2, -380, (PZ0 + PZ1) / 2], [PX1 - PX0, 640, PZ1 - PZ0], S.mat({ kind: 'glass', ior: 1.333, absorb: water, shadowT: 0.95 }));
+      const rr = rng(23), stoneM = [0.8, 1, 1.2].map((k) => S.mat({ albedo: [1, 1, 1], tex: S.tex(plasterTex(40 + k * 10, 0.3)), tint: true, reflectance: (l) => SPEC.stone(l) * k, coat: { ior: 1.5, rough: 0.5 } }));
+      const rim = (x, z) => { const r = 180 + rr() * 220; S.sphere([x, r * 0.25, z], [r, r * 0.55, r * (0.8 + rr() * 0.4)], stoneM[Math.floor(rr() * 3)], [rr() * 360, 0, 0]); };
+      for (let x = PX0; x <= PX1; x += 420 + rr() * 200) { rim(x, PZ0 - 60); rim(x, PZ1 + 60); }
+      for (let z = PZ0; z <= PZ1; z += 420 + rr() * 200) { rim(PX0 - 60, z); rim(PX1 + 60, z); }
+      const reed = S.mat({ reflectance: (l) => SPEC.leaf(l) * 0.8 + SPEC.dryGrass(l) * 0.4 });
+      for (let k = 0; k < 70; k++) { const x = PX0 + 300 + rr() * 2200, z = PZ1 - 300 - rr() * 3000, hh = 900 + rr() * 900; seg(S, [x, -600, z], [x + (rr() - 0.5) * 300, hh, z + (rr() - 0.5) * 300], 6, reed); }
+      // trees: broadleaf, a few conifers and birches; bushes; a hedge and a far tree line
       const r = rng(17);
-      for (let k = 0; k < 12; k++) { const x = (r() - 0.5) * 40000, z = 12000 + r() * 70000; if (Math.abs(x - 2500) < 3000 || (Math.abs(x + 9000) < 7000 && Math.abs(z - 30000) < 6000)) continue; tree(S, x, z, 7000 + r() * 6000, 2400 + r() * 1500, k % 2 ? leaf : leaf2, bark); }
-      // benches
-      const wood = S.mat({ albedo: '#8a5a36', coat: { ior: 1.5, rough: 0.35 } }), iron = S.mat({ albedo: '#202020', coat: { ior: 1.5, rough: 0.3 } });
-      for (const z of [14000, 26000]) { S.box([4400, 450, z], [500, 40, 1800], wood); S.box([4650, 750, z], [40, 400, 1800], wood); for (const dz of [-800, 800]) S.box([4450, 225, z + dz], [450, 450, 40], iron); }
+      const clear = (x, z) => Math.abs(x - 2500) < 3500 || (x > PX0 - 3000 && x < PX1 + 3000 && z > PZ0 - 3000 && z < PZ1 + 3000) || (Math.abs(x) < 7000 && z < 6000);
+      let placed = 0;
+      for (let k = 0; placed < 14 && k < 200; k++) {
+        const x = (r() - 0.5) * 50000, z = 9000 + r() * 70000;
+        if (clear(x, z)) continue;
+        const kind = placed % 5 === 3 ? 'conifer' : placed % 5 === 4 ? 'birch' : 'broad';
+        const hh = kind === 'conifer' ? 11000 + r() * 6000 : kind === 'birch' ? 9000 + r() * 4000 : 8000 + r() * 6000;
+        addTree(S, x, z, { kind, h: hh, R: kind === 'conifer' ? 2400 + r() * 800 : kind === 'birch' ? hh * 0.22 : hh * (0.3 + r() * 0.1), seed: 100 + k });
+        placed++;
+      }
+      for (let k = 0; k < 9; k++) addTree(S, -70000 + k * 17000 + r() * 6000, 115000 + r() * 15000, { h: 12000 + r() * 6000, R: 4000 + r() * 1500, seed: 300 + k, cards: 160, card: 2200 });
+      for (let k = 0; k < 10; k++) { const x = (r() < 0.5 ? -1 : 1) * (5000 + r() * 9000) + 2500, z = 6000 + r() * 45000; if (!clear(x, z)) addBush(S, x, z, 600 + r() * 700); }
+      addHedge(S, 9000, 30000, 62000, 1500, 900);
+      // benches (slatted seats, cast-iron ends), a bin, park lamps
+      const wood = S.mat({ albedo: [1, 1, 1], tex: S.tex(woodTex(512, 512, '#8a5a36', 21)), coat: { ior: 1.5, rough: 0.35 } }), iron = S.mat({ albedo: '#1b1c1d', coat: { ior: 1.5, rough: 0.3 } });
+      for (const z of [14000, 26000]) {
+        for (let i = 0; i < 4; i++) S.box([4330 + i * 120, 450, z], [100, 35, 1800], wood);
+        for (let i = 0; i < 3; i++) S.box([4680, 640 + i * 130, z], [30, 95, 1800], wood, [0, 0, 8]);
+        for (const dz of [-800, 800]) { S.box([4450, 225, z + dz], [480, 450, 50], iron); S.box([4660, 650, z + dz], [50, 450, 50], iron); }
+      }
+      S.post(4300, 0, 20000, 260, 900, S.mat({ albedo: '#24402c', coat: { ior: 1.5, rough: 0.4 } }));
+      for (const z of [10000, 30000, 50000]) { S.post(4000, 0, z, 55, 3600, iron); S.box([4000, 3750, z], [320, 400, 320], S.mat({ albedo: '#dad6c8', coat: { ior: 1.5, rough: 0.1 } })); S.box([4000, 3980, z], [420, 60, 420], iron); }
       S.sphere([500, 110, 9000], 110, S.mat({ albedo: '#c8202a', coat: { ior: 1.5, rough: 0.15 } }));
-      // distant city: glass towers catch the sun
-      const tower = S.mat({ albedo: '#3b4b5c', coat: { ior: 1.6, rough: 0.02 } });
-      for (let k = 0; k < 6; k++) { const h = 30000 + r() * 60000, x = -60000 + k * 24000 + r() * 8000; S.box([x, h / 2, 160000 + r() * 30000], [14000, h, 14000], k % 2 ? tower : S.mat({ albedo: [1, 1, 1], tex: S.tex(facadeTex(8, 20, k + 3, 0, '#b8b0a2').albedo) })); }
+      // distant city: glass curtain walls (mullion grid) catch the sun and the clouds; stone towers with windows
+      const mull = { type: 'mesh', pitch: 1500, wire: 90 };
+      for (let k = 0; k < 7; k++) {
+        const h = 30000 + r() * 70000, x = -75000 + k * 24000 + r() * 8000, zz = 160000 + r() * 30000, w = 12000 + r() * 6000;
+        const m = k % 2 ? S.mat({ albedo: '#2a3846', albedo2: '#8d9399', pattern: { ...mull, pitch: 1500 + 300 * (k % 3) }, coat: { ior: 1.6, rough: 0.01 } })
+          : S.mat({ albedo: [1, 1, 1], tex: S.tex(facadeTex(Math.round(w / 3000), Math.round(h / 3500), k + 3, 0, '#c9c0b0').albedo), tint: true, reflectance: SPEC.concrete, texGain: 1.3, coat: { ior: 1.5, rough: 0.6 } });
+        S.box([x, h / 2, zz], [w, h, w], m);
+      }
       if (p.fence) {
         const zf = 3000;
         const wire = S.mat({ albedo: '#a2a5a8', coat: { ior: 1.5, rough: 0.35 }, pattern: { type: 'mesh', pitch: 50, wire: 3.5, angle: Math.PI / 4, see: true } });
@@ -442,7 +524,11 @@ export const MORE_SCENES = {
       S.view('Through the fence', [0, 1450, 2250], 0, 2, { focus: 30000 });
       S.view('Into the sun', [0, 1600, 500], sy, Math.min(35, Math.max(2, spt - 4)));
       S.view('Pond reflections', [-9000, 1600, 22000], 0, -12);
+      // a close look at the nearest broadleaf tree
+      const tr = S.trees.filter((t) => t.kind === 'broad' && t.z < 60000).sort((a, b) => Math.hypot(a.x, a.z) - Math.hypot(b.x, b.z))[0];
+      if (tr) { const cam = [tr.x + 0.3 * tr.R, 1600, tr.z - 1.9 * tr.h]; S.view('A tree', cam, ...lookAt(cam, [tr.x, tr.y0 + tr.h * 0.5, tr.z]), { focus: Math.hypot(cam[0] - tr.x, cam[2] - tr.z) }); }
       S.notes.push('The sun disc is about a billion cd/m²: with it in the frame, the starburst comes from the aperture blades and the coloured flare dots from reflections between the lens elements.');
+      S.notes.push('Leaves and grass use measured-style spectra: they reflect ~12% of green light but ~45% beyond 700 nm, and leaves let light through, so backlit foliage glows. Clouds are lit by the sun\'s own spectrum and direction.');
       return S.build();
     },
   },

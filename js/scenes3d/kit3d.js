@@ -32,7 +32,10 @@ export class Scene3D {
     this.illum = null; this._illumY = 0; this.matCache = new Map();
   }
   // ---------------------------------------------------------------- materials
-  /** opts: { albedo '#rrggbb'|[lin r,g,b], tex, rep:[u,v], alphaTex, coat:{ior, rough}, pattern, albedo2, emit (bins), emitTex, kind } */
+  /**
+   * opts: { albedo '#rrggbb'|[lin r,g,b], reflectance (spectral), tex, rep:[u,v], tint (texture × reflectance), tex2/rep2 (large-scale
+   * variation, multiplied), alphaTex, transmittance (spectral, thin translucent sheets), coat:{ior, rough}, pattern, albedo2, emit (bins), emitTex, kind }
+   */
   mat(opts = {}) {
     const m = { kind: opts.kind || 'diffuse', ...opts };
     if (typeof m.albedo === 'string') m.albedo = hex(m.albedo);
@@ -42,6 +45,8 @@ export class Scene3D {
     const spec = (r) => Array.from(binMean(typeof r === 'number' ? () => r : r));
     if (m.reflectance !== undefined) { m.reflBins = spec(m.reflectance); delete m.reflectance; }
     if (m.reflectance2 !== undefined) { m.refl2Bins = spec(m.reflectance2); delete m.reflectance2; }
+    if (m.transmittance !== undefined) { m.transBins = spec(m.transmittance); delete m.transmittance; }
+    if (m.tex2 === undefined) m.tex2 = -1;
     if (m.tex === undefined) m.tex = -1;
     this.materials.push(m);
     return this.materials.length - 1;
@@ -119,13 +124,14 @@ export class Scene3D {
     this.sun_ = { dir, cosR: Math.cos(0.2666 * D2R), E: this.emitBins(spd, lux) };
     this._illum(spd, lux * 1e-3);
   }
-  /** sky dome: zenith & horizon luminance (cd/m²); ground radiance from ground albedo and sky/sun */
+  /** sky dome: zenith & horizon luminance (cd/m²); ground radiance from ground albedo and sky/sun.
+   *  opts.clouds = { cover (0..1), seed, height (mm), tau (optical depth of thick cloud) }: a sunlit cumulus layer */
   sky(zenNits, horNits, opts = {}) {
     const spd = opts.spd || 'SKY';
     const gA = opts.groundAlbedo ?? 0.15;
     const sunE = this.sun_ ? Math.max(0, this.sun_.dir[1]) * (opts.sunLux ?? 0) : 0;
     const gN = (gA * (sunE + Math.PI * 0.5 * (zenNits + horNits))) / Math.PI;
-    this.sky_ = { zen: this.emitBins(spd, zenNits), hor: this.emitBins(opts.horSpd || spd, horNits), gnd: this.emitBins('D65', gN), k: opts.k ?? 3 };
+    this.sky_ = { zen: this.emitBins(spd, zenNits), hor: this.emitBins(opts.horSpd || spd, horNits), gnd: this.emitBins('D65', gN), k: opts.k ?? 3, clouds: opts.clouds || null };
     this._illum(spd, (zenNits + horNits) * 0.5 * Math.PI * 1e-3 * (opts.weight ?? 1));
   }
 

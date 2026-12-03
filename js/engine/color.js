@@ -115,9 +115,9 @@ export const WB_PRESETS = {
  * Auto white balance (illuminant estimation, as camera AWB does): compares the robust grey-world
  * channel averages of the scene with the camera's response to candidate illuminants along the
  * Planckian/daylight locus (2000–12000 K) with a green–magenta tint, and returns the best match.
- * chanAvg: per-channel mean signal over mid-tone pixels.
+ * chanAvg: per-channel mean signal over mid-tone pixels. opts.daylight: weight of a prior toward ~5600 K.
  */
-export function estimateIlluminant(channels, trans, chanAvg) {
+export function estimateIlluminant(channels, trans, chanAvg, opts = {}) {
   const C = channels.length;
   if (C < 2) return { spd: ILLUMINANTS.D65.spd, cct: 6504, tint: 0 };
   const planckN = (l, T) => 1 / (Math.pow(l * 1e-9, 5) * (Math.exp(1.4388e-2 / (l * 1e-9 * T)) - 1));
@@ -142,6 +142,10 @@ export function estimateIlluminant(channels, trans, chanAvg) {
     for (let k = 0; k < C; k++) d += (r[k] - target[k]) ** 2;
     // prior: real scenes are rarely strongly tinted
     d += 0.4 * c.tint * c.tint;
+    // prior from scene brightness (as camera AWB uses the lux level): very bright scenes are lit by daylight
+    if (opts.daylight) d += opts.daylight * Math.log(c.T / 5600) ** 2;
+    // camera AWB tuning leaves very warm light (sodium, candles, tungsten) a little warm rather than fully neutral
+    if (c.T < 3000) d += 0.6 * Math.log(3000 / c.T) ** 2;
     if (d < bd) { bd = d; best = c; }
   }
   return { spd: best.spd, cct: Math.round(best.T), tint: best.tint };
