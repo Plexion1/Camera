@@ -315,14 +315,14 @@ export const MORE_SCENES = {
       S.floor([0, 0, 2000], [RW, z1 - z0], S.mat({ albedo: '#3a3b3d', coat: { ior: 1.5, rough: 0.35 } }));
       S.quad([0, RH, 2000], [RW, z1 - z0], S.mat({ albedo: '#2a2a2c' }), FACE_DOWN);
       for (const s of [-1, 1]) S.quad([s * RW / 2, RH / 2, 2000], [z1 - z0, RH], cyc, [s * 90, 0, 0]);
-      S.quad([0, RH / 2, z1], [RW, RH], S.mat({ albedo: '#33435a' }));
+      S.quad([0, RH / 2, z1], [RW, RH], S.mat({ albedo: '#55667f' }));
       S.quad([0, RH / 2, z0], [RW, RH], cyc, [180, 0, 0]);
       // presenter at a news desk
       mannequin(S, 0, 1600, 2600, { shirt: '#56677d' });
       S.box([0, 375, 2150], [1600, 750, 600], S.mat({ albedo: '#1b2a3d', coat: { ior: 1.5, rough: 0.08 } }));
       // lighting: key + fill softboxes, back light, a ceiling panel above the camera
       const key = [-1500, 2300, 1400], fill = [1600, 2000, 1300], head = [0, 1600, 2600];
-      S.panel(key, [600, 900], facing(key, head), { lumens: 3000, spd: 'LED5000' });
+      S.panel(key, [600, 900], facing(key, head), { lumens: 1800, spd: 'LED5000' });
       S.panel(fill, [600, 900], facing(fill, head), { lumens: 1100, spd: 'LED5000' });
       S.lamp([700, 3300, 3900], 60, { candela: 900, spd: 'HALOGEN', prof: { dir: [-0.5, -1.2, -1.0], inner: 15, outer: 30, back: 0 } });
       S.panel([0, RH - 5, 300], [600, 600], FACE_DOWN, { lumens: 3000, spd: 'LED4000' });
@@ -490,7 +490,7 @@ export const MORE_SCENES = {
       S.post(0, 1700, 800, 3, 1700, S.mat({ albedo: '#111' }));
       S.cyl([0, 1650, 800], [140, 140], 120, S.mat({ albedo: '#1d1d1d', coat: { ior: 1.5, rough: 0.3 } }), [0, 90, 0], { caps: false });
       S.lamp([0, 1640, 800], 30, { lumens: 350, spd: 'LED2700', prof: { dir: [0, -1, 0], inner: 35, outer: 60, back: 0.02 } });
-      S.view('Mug, lights behind (focus near)', [-80, 930, 200], 0, -6, { focus: 460 });
+      S.view('Mug, lights behind (focus near)', [-80, 870, 200], 0, 5, { focus: 460 });
       S.view('Lights in focus', [0, 1500, 1500], 0, 8, { focus: 4100 });
       S.view('Candle close-up', [160, 900, 380], 0, -8, { focus: 320 });
       S.notes.push('Out-of-focus lights spread into copies of the aperture. A phone\'s tiny lens keeps them small; a big sensor with a wide aperture (e.g. Full-frame + 50 mm f/1.8) makes big discs, and a heart drawn under Aperture & bokeh makes hearts.');
