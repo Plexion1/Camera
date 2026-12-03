@@ -139,7 +139,7 @@ export function computeGhosts(job, sources) {
       stats.filled++;
       let tgt = imgs, ox = 0, oy = 0, tw = fw, th = fh;
       if (spread) {
-        const mg = src.kind === 'veil' ? 1 : 0.5; // the triangle kernel reaches a full tile width out
+        const mg = src.kind === 'veil' ? 1 : src.kind === 'light' ? 0.8 : 0.5; // the kernels' reach (see below)
         ox = Math.floor(bx0 - bwx * mg - 2); oy = Math.floor(by0 - bwy * mg - 2);
         tw = Math.ceil(bx1 + bwx * mg + 3) - ox; th = Math.ceil(by1 + bwy * mg + 3) - oy;
         if (tw * th > 8e6) { tw = fw; th = fh; ox = 0; oy = 0; }
@@ -160,10 +160,17 @@ export function computeGhosts(job, sources) {
       }
       if (spread) {
         for (let c = 0; c < C; c++) {
-          boxBlur(tgt[c], tw, th, Math.max(1, Math.round(bwx)), Math.max(1, Math.round(bwy)));
-          // veil tiles tile the frame: a second pass (triangle kernel) reconstructs the scene's ghost image linearly
-          // between tile centres instead of as a mosaic of tile-sized blocks
-          if (src.kind === 'veil') boxBlur(tgt[c], tw, th, Math.max(1, Math.round(bwx)), Math.max(1, Math.round(bwy)));
+          if (src.kind === 'light') {
+            // a lamp's image is a round disc, not a square: three box passes of half its width give a round blob
+            // with the disc's second moment (σ² = D²/16)
+            const hx = Math.max(1, Math.round(bwx / 2)), hy = Math.max(1, Math.round(bwy / 2));
+            for (let r = 0; r < 3; r++) boxBlur(tgt[c], tw, th, hx, hy);
+          } else {
+            boxBlur(tgt[c], tw, th, Math.max(1, Math.round(bwx)), Math.max(1, Math.round(bwy)));
+            // veil tiles tile the frame: a second pass (triangle kernel) reconstructs the scene's ghost image
+            // linearly between tile centres instead of as a mosaic of tile-sized blocks
+            if (src.kind === 'veil') boxBlur(tgt[c], tw, th, Math.max(1, Math.round(bwx)), Math.max(1, Math.round(bwy)));
+          }
           const t = tgt[c], im = imgs[c];
           for (let y = Math.max(0, oy); y < Math.min(fh, oy + th); y++) {
             const ro = (y - oy) * tw - ox, wo = y * fw;
