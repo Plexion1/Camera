@@ -51,6 +51,21 @@ export function loadScene3D(sc) {
         lo[k] = Math.min(lo[k], v); hi[k] = Math.max(hi[k], v);
       }
     }
+    if (o.shape === 'blob') {
+      // smooth union of ellipsoids (world space): bounds from the parts plus their blend radius
+      const B = o.blob, n = B.parts.length;
+      const C = new Float64Array(3 * n), IR = new Float64Array(9 * n), RR = new Float64Array(3 * n), K = new Float64Array(n), MI = new Int32Array(n);
+      const blo = [Infinity, Infinity, Infinity], bhi = [-Infinity, -Infinity, -Infinity];
+      B.parts.forEach((q, i) => {
+        C.set(q.c, 3 * i); RR.set(q.r, 3 * i); K[i] = q.k; MI[i] = q.mat;
+        const R = q.R; // rows of the part's rotation; local = Rᵀ·(p − c)
+        IR.set([R[0][0], R[1][0], R[2][0], R[0][1], R[1][1], R[2][1], R[0][2], R[1][2], R[2][2]], 9 * i);
+        const m = Math.max(...q.r) + q.k;
+        for (let k = 0; k < 3; k++) { blo[k] = Math.min(blo[k], q.c[k] - m); bhi[k] = Math.max(bhi[k], q.c[k] + m); }
+      });
+      const bc = [0, 1, 2].map((k) => (blo[k] + bhi[k]) / 2), br = Math.max(...[0, 1, 2].map((k) => (bhi[k] - blo[k]) / 2));
+      return { ...o, idx, I: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], sx: br, sy: br, sz: br, lo: blo, hi: bhi, shapeId: 5, m: mats[o.mat], bl: { n, C, IR, RR, K, MI, bc, br } };
+    }
     return { ...o, idx, I, sx, sy, sz, lo, hi, shapeId: { sphere: 0, box: 1, quad: 2, disk: 3, cyl: 4 }[o.shape], m: mats[o.mat] };
   });
   const lights = (sc.lights || []).map((l) => ({ ...l, L: Float64Array.from(l.L), Y: lumY(l.L) }));
@@ -154,7 +169,7 @@ function buildBVH(objs) {
 
 // ------------------------------------------------------------------------------------------ intersection
 // Hit record (module-level scratch)
-const H = { t: 0, ob: null, lx: 0, ly: 0, lz: 0, face: 0, nx: 0, ny: 0, nz: 0, px: 0, py: 0, pz: 0 };
+const H = { t: 0, ob: null, lx: 0, ly: 0, lz: 0, face: 0, nx: 0, ny: 0, nz: 0, px: 0, py: 0, pz: 0, mi: -1, m: null };
 const STACK = new Int32Array(256), STACKT = new Float64Array(256);
 
 function hitObject(ob, ox, oy, oz, dx, dy, dz, tmin, tmax, rec) {
@@ -217,8 +232,37 @@ function hitObject(ob, ox, oy, oz, dx, dy, dz, tmin, tmax, rec) {
       if (!(t < tmax)) return false;
       break;
     }
+    case 5: { // blob: sphere-trace the smooth-union distance field inside its bounds
+      const lo = ob.lo, hi = ob.hi;
+      let t0 = -Infinity, t1 = Infinity;
+      for (let k = 0; k < 3; k++) {
+        const Pk = k === 0 ? ox : k === 1 ? oy : oz, Qk = k === 0 ? dx : k === 1 ? dy : dz;
+        if (Math.abs(Qk) < 1e-15) { if (Pk < lo[k] || Pk > hi[k]) return false; continue; }
+        let ta = (lo[k] - Pk) / Qk, tb = (hi[k] - Pk) / Qk;
+        if (ta > tb) { const q = ta; ta = tb; tb = q; }
+        if (ta > t0) t0 = ta; if (tb < t1) t1 = tb;
+        if (t0 > t1) return false;
+      }
+      t1 = Math.min(t1, tmax);
+      let tt = Math.max(t0, tmin);
+      if (tt >= t1) return false;
+      // leaving the surface (shadow / reflected rays start on it): step off first
+      if (blobSDF(ob.bl, ox + dx * tt, oy + dy * tt, oz + dz * tt) < 0.02) tt += 0.06;
+      let ok = false;
+      for (let it = 0; it < 200 && tt < t1; it++) {
+        const d = blobSDF(ob.bl, ox + dx * tt, oy + dy * tt, oz + dz * tt);
+        if (d < 0.004) { ok = true; break; }
+        tt += Math.max(0.003, d * 0.9);
+      }
+      if (!ok || tt >= t1) return false;
+      t = tt; face = 0;
+      rec.mi = ob.bl.MI[BLOB_NEAR];
+      rec.t = t; rec.ob = ob; rec.face = 0; rec.lx = ox + t * dx; rec.ly = oy + t * dy; rec.lz = oz + t * dz;
+      return true;
+    }
     default: return false;
   }
+  rec.mi = -1;
   rec.t = t; rec.ob = ob; rec.face = face;
   rec.lx = px + t * qx; rec.ly = py + t * qy; rec.lz = pz + t * qz;
   return true;
@@ -274,9 +318,27 @@ function intersect(ox, oy, oz, dx, dy, dz, tmax = Infinity, skip = -1) {
   if (found) finishHit(ox, oy, oz, dx, dy, dz);
   return found;
 }
-const TMP = { t: 0, ob: null, lx: 0, ly: 0, lz: 0, face: 0 };
-function copyHit(a, b) { b.t = a.t; b.ob = a.ob; b.lx = a.lx; b.ly = a.ly; b.lz = a.lz; b.face = a.face; }
+const TMP = { t: 0, ob: null, lx: 0, ly: 0, lz: 0, face: 0, mi: -1 };
+function copyHit(a, b) { b.t = a.t; b.ob = a.ob; b.lx = a.lx; b.ly = a.ly; b.lz = a.lz; b.face = a.face; b.mi = a.mi; }
 
+/** smooth-union distance (mm) of a blob's ellipsoids at (x,y,z); sets BLOB_NEAR to the closest part */
+let BLOB_NEAR = 0;
+function blobSDF(B, x, y, z) {
+  const C = B.C, IR = B.IR, RR = B.RR, K = B.K;
+  let d = Infinity, bd = Infinity;
+  for (let i = 0, n = B.n; i < n; i++) {
+    const qx = x - C[3 * i], qy = y - C[3 * i + 1], qz = z - C[3 * i + 2], o = 9 * i;
+    const lx = IR[o] * qx + IR[o + 1] * qy + IR[o + 2] * qz, ly = IR[o + 3] * qx + IR[o + 4] * qy + IR[o + 5] * qz, lz = IR[o + 6] * qx + IR[o + 7] * qy + IR[o + 8] * qz;
+    const rx = RR[3 * i], ry = RR[3 * i + 1], rz = RR[3 * i + 2];
+    const a = lx / rx, b = ly / ry, c = lz / rz, k0 = Math.sqrt(a * a + b * b + c * c);
+    const a2 = a / rx, b2 = b / ry, c2 = c / rz, k1 = Math.sqrt(a2 * a2 + b2 * b2 + c2 * c2);
+    const e = k1 > 1e-12 ? (k0 * (k0 - 1)) / k1 : -Math.min(rx, ry, rz);
+    if (e < bd) { bd = e; BLOB_NEAR = i; }
+    if (d === Infinity) d = e;
+    else { const k = K[i], h = Math.max(k - Math.abs(d - e), 0) / k; d = Math.min(d, e) - h * h * k * 0.25; }
+  }
+  return d;
+}
 function finishHit(ox, oy, oz, dx, dy, dz) {
   const ob = H.ob, I = ob.I;
   H.px = ox + H.t * dx; H.py = oy + H.t * dy; H.pz = oz + H.t * dz;
@@ -286,7 +348,10 @@ function finishHit(ox, oy, oz, dx, dy, dz) {
     case 1: { const a = Math.abs(H.face) - 1, s = Math.sign(H.face); if (a === 0) nlx = s; else if (a === 1) nly = s; else nlz = s; break; }
     case 2: case 3: nlz = 1; break;
     case 4: if (H.face === 0) { nlx = H.lx; nly = H.ly; } else nlz = H.face; break;
+    case 5: { const B = ob.bl, e = 0.02, x = H.lx, y = H.ly, z = H.lz;
+      nlx = blobSDF(B, x + e, y, z) - blobSDF(B, x - e, y, z); nly = blobSDF(B, x, y + e, z) - blobSDF(B, x, y - e, z); nlz = blobSDF(B, x, y, z + e) - blobSDF(B, x, y, z - e); break; }
   }
+  H.m = H.mi >= 0 ? S.mats[H.mi] : ob.m;
   let nx = I[0] * nlx + I[4] * nly + I[8] * nlz, ny = I[1] * nlx + I[5] * nly + I[9] * nlz, nz = I[2] * nlx + I[6] * nly + I[10] * nlz;
   const l = Math.hypot(nx, ny, nz) || 1;
   H.nx = nx / l; H.ny = ny / l; H.nz = nz / l;
@@ -311,6 +376,11 @@ function planarCoords() {
       P.u = (c1 + 1) / 2; P.v = (1 - c2) / 2; P.a = c1 * s1; P.b = c2 * s2; P.ha = s1; P.hb = s2; break;
     }
     case 2: case 3: P.u = (H.lx + 1) / 2; P.v = (1 - H.ly) / 2; P.a = H.lx * ob.sx; P.b = H.ly * ob.sy; P.ha = ob.sx; P.hb = ob.sy; P.ia = 0; P.ib = 1; break;
+    case 5: {
+      const B = ob.bl, x = H.lx - B.bc[0], y = H.ly - B.bc[1], z = H.lz - B.bc[2], r = Math.hypot(x, y, z) || 1;
+      P.u = 0.5 + Math.atan2(x, z) / (2 * Math.PI); P.v = Math.acos(Math.max(-1, Math.min(1, y / r))) / Math.PI;
+      P.a = (P.u - 0.5) * 2 * Math.PI * B.br; P.b = (0.5 - P.v) * Math.PI * B.br; P.ha = Math.PI * B.br; P.hb = 0.5 * Math.PI * B.br; P.curved = true; P.ia = 0; P.ib = 1; break;
+    }
     case 4:
       if (H.face === 0) { P.u = 0.5 + Math.atan2(H.lx, H.ly) / (2 * Math.PI); P.v = (1 - H.lz) / 2; P.a = (P.u - 0.5) * 2 * Math.PI * ob.sx; P.b = H.lz * ob.sz; P.ha = Math.PI * ob.sx; P.hb = ob.sz; P.curved = true; }
       else { P.u = (H.lx + 1) / 2; P.v = (1 - H.ly) / 2; P.a = H.lx * ob.sx; P.b = H.ly * ob.sy; P.ha = ob.sx; P.hb = ob.sy; }
@@ -553,6 +623,8 @@ function buildClouds(o, sun, sky) {
   const cl = { g, N, tile: o.tile ?? 14e6, H: o.height ?? 1.6e6, thr, soft: (1 - thr) * 0.55, tau: o.tau ?? 40, ox: 0, oz: 0, fade: o.fade ?? 30e6,
     sunE: sun ? sun.E : null, sunDir: sun ? sun.dir : [0, 1, 0], amb: new Float64Array(M) };
   for (let m = 0; m < M; m++) cl.amb[m] = 0.5 * (sky.zen[m] + sky.hor[m]);
+  // mean optical depth where it is cloudy (for the smoothed sky seen by diffuse indirect rays)
+  { let sT = 0, nT = 0; for (let i = 0; i < g.length; i += 7) { const d = (g[i] - thr) / ((1 - thr) * 0.55); if (d > 0) { sT += (o.tau ?? 40) * Math.min(1, d) ** 2; nT++; } } cl.tauMean = nT ? sT / nT : 0; cl.cover = cover; }
   // the sun is in a gap (the scene's direct sunlight assumes a clear line of sight)
   if (sun && sun.dir[1] > 0.01) {
     for (let k = 0; k < 400; k++) {
@@ -584,12 +656,14 @@ function cloudTau(cl, dx, dy, dz) {
   return d <= 0 ? 0 : cl.tau * Math.min(1, d) * Math.min(1, d);
 }
 const CLOUD_G = 0.75;
-function cloudOver(cl, dx, dy, dz, out) {
-  const tau = cloudTau(cl, dx, dy, dz);
+function cloudOver(cl, dx, dy, dz, out, smooth) {
+  // smooth: diffuse indirect rays see the layer's average (coverage × mean cloud) instead of individual clouds;
+  // the light a wall receives from a cloudy sky barely depends on where each cloud is, but sampling them is noisy
+  const tau = smooth ? cl.tauMean : cloudTau(cl, dx, dy, dz);
   if (tau <= 0) return;
   const s = cl.H / dy;
   const mu = Math.max(0.05, dy);
-  const alpha = (1 - Math.exp(-tau / mu)) * Math.exp(-s / cl.fade); // opacity (far clouds sink into the haze)
+  const alpha = (1 - Math.exp(-tau / mu)) * Math.exp(-s / cl.fade) * (smooth ? cl.cover : 1); // opacity (far clouds sink into the haze)
   if (alpha <= 1e-4) return;
   const sd = cl.sunDir, mu0 = Math.max(0, sd[1]);
   const cosT = dx * sd[0] + dy * sd[1] + dz * sd[2];
@@ -613,7 +687,7 @@ function skyRadiance(dx, dy, dz, out, withSun) {
   if (sk) {
     if (dy >= 0) { const t = Math.pow(1 - dy, sk.k); for (let m = 0; m < M; m++) out[m] = sk.zen[m] * (1 - t) + sk.hor[m] * t; }
     else { const t = Math.min(1, -dy * 8); for (let m = 0; m < M; m++) out[m] = sk.hor[m] * (1 - t) + sk.gnd[m] * t; }
-    if (sk.cl && dy > 0.004) cloudOver(sk.cl, dx, dy, dz, out);
+    if (sk.cl && dy > 0.004) cloudOver(sk.cl, dx, dy, dz, out, !withSun);
   }
   const sun = S.sun;
   if (withSun && sun && dx * sun.dir[0] + dy * sun.dir[1] + dz * sun.dir[2] >= sun.cosR) for (let m = 0; m < M; m++) out[m] += sun.Ld[m];
@@ -641,7 +715,7 @@ function shadowT(ox, oy, oz, dx, dy, dz, tmax, skipObj, Tout) {
   let tr = 1, oX = ox, oY = oy, oZ = oz, left = tmax;
   for (let it = 0; it < 24; it++) {
     if (!intersect(oX, oY, oZ, dx, dy, dz, left, skipObj)) return tr;
-    const m = H.ob.m;
+    const m = H.m;
     if (H.ob.idx === skipObj) return tr;
     if (H.ob.noShadow) { /* pass */ }
     else if (m.kind === 'glass') { tr *= m.shadowT ?? 0.9; if (Tout && m.absorb) for (let k = 0; k < M; k++) Tout[k] *= m.absorb[k]; }
@@ -881,7 +955,7 @@ function traceRay(ox, oy, oz, dx, dy, dz, aux, wt, len, cw, depth, kind) {
     sp--;
     return;
   }
-  const t = H.t, ob = H.ob, m = ob.m;
+  const t = H.t, ob = H.ob, m = H.m;
   const px = H.px, py = H.py, pz = H.pz, hface = H.face;
   const hnx = H.nx, hny = H.ny, hnz = H.nz;
   let nx = hnx, ny = hny, nz = hnz;
@@ -1119,7 +1193,7 @@ function gatherAt(px, py, pz, nx, ny, nz, nRays, bounces, seed, out) {
         for (let k = 0; k < M; k++) out[k] += thr[k] * tmp[k];
         break;
       }
-      const ob = H.ob, m = ob.m;
+      const ob = H.ob, m = H.m;
       let hx = H.nx, hy = H.ny, hz = H.nz;
       if (hx * dx + hy * dy + hz * dz > 0 && m.kind !== 'glass') { hx = -hx; hy = -hy; hz = -hz; }
       const qx = H.px, qy = H.py, qz = H.pz;
@@ -1483,7 +1557,7 @@ function quickMedian(a, n) {
 function firstOpaque(ox, oy, oz, dx, dy, dz) {
   for (let pass = 0; pass < 8; pass++) {
     if (!intersect(ox, oy, oz, dx, dy, dz)) return false;
-    const m = H.ob.m;
+    const m = H.m;
     if (m.kind !== 'glass' && !(m.pattern && m.pattern.see)) return true;
     ox = H.px + dx * EPS; oy = H.py + dy * EPS; oz = H.pz + dz * EPS;
   }
@@ -1507,7 +1581,7 @@ export function gatherGrid(job) {
     if (!firstOpaque(B.o[0], B.o[1], B.o[2], dx, dy, dz)) continue;
     let nx = H.nx, ny = H.ny, nz = H.nz;
     if (nx * dx + ny * dy + nz * dz > 0) { nx = -nx; ny = -ny; nz = -nz; }
-    const m = H.ob.m;
+    const m = H.m;
     if (m.kind === 'metal' || m.kind === 'glass' || m.kind === 'emit') continue;
     const g = gj * gw + gi;
     gP.set([H.px, H.py, H.pz, nx, ny, nz, (H.px - B.o[0]) * B.f[0] + (H.py - B.o[1]) * B.f[1] + (H.pz - B.o[2]) * B.f[2]], g * 7);

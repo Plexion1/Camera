@@ -2,7 +2,7 @@
 // Everything is physical geometry, materials and calibrated light sources (lumens, candela, cd/m², lux);
 // glare, ghosts, moiré, bokeh and mirror tints are left to the ray tracer and the lens model.
 import { Scene3D, noiseTex, brickTex, facadeTex, woodTex, hex, rng } from './kit3d.js';
-import { SPEC, addTree, addBush, addHedge, addHouse, grassTex, patchTex, gravelTex, plasterTex, pavingTex, fbm, pixTex, facadeTex2 } from './nature.js';
+import { SPEC, addTree, addBush, addHedge, addHouse, addPerson, sprayCards, natureMats, grassTex, patchTex, gravelTex, plasterTex, pavingTex, fbm, pixTex, facadeTex2 } from './nature.js';
 import { drawUI, drawPhoto, drawText } from '../scenes/art.js';
 import { makeCanvas } from '../scenes/kit.js';
 import { sample, planck } from '../engine/spectra.js';
@@ -49,25 +49,8 @@ export function screenContent(kind, img) {
   };
 }
 
-/** a simple mannequin bust facing -Z; (x, hy, z) is the centre of the head */
-function mannequin(S, x, hy, z, opts = {}) {
-  const skin = S.mat({ albedo: opts.skin || '#c48c6a', coat: { ior: 1.4, rough: 0.45 } });
-  const hair = S.mat({ albedo: opts.hair || '#2a1d16', coat: { ior: 1.55, rough: 0.35 } });
-  const sh = hex(opts.shirt || '#2f4a6b');
-  const shirt = S.mat({ albedo: sh, albedo2: sh.map((v) => v * 0.75), pattern: { type: 'weave', pitch: 0.8, wire: 0.4 } });
-  S.sphere([x, hy, z], [78, 102, 92], skin);
-  S.sphere([x, hy + 26, z + 16], [84, 90, 90], hair);
-  for (const s of [-1, 1]) {
-    S.sphere([x + s * 31, hy + 10, z - 73], 13, S.mat({ albedo: '#e6e0d6', coat: { ior: 1.37, rough: 0.02 } }));
-    S.sphere([x + s * 31, hy + 10, z - 82.5], 5.5, S.mat({ albedo: '#3b2a1e', coat: { ior: 1.37, rough: 0.0 } }));
-    S.sphere([x + s * 79, hy - 2, z + 2], [12, 28, 18], skin);
-  }
-  S.sphere([x, hy - 12, z - 88], [13, 22, 16], skin);
-  S.sphere([x, hy - 50, z - 78], [25, 7, 8], S.mat({ albedo: '#a65a52', coat: { ior: 1.4, rough: 0.25 } }));
-  S.post(x, hy - 190, z + 6, 50, 110, skin);
-  S.sphere([x, hy - 255, z + 18], [215, 115, 110], shirt);
-  S.box([x, hy - 470, z + 18], [400, 420, 215], shirt);
-}
+/** a head-and-shoulders figure facing -Z; (x, hy, z) is the centre of the head */
+function mannequin(S, x, hy, z, opts = {}) { addPerson(S, x, hy, z, opts); }
 
 function car(S, x, z, color, dir = 1, opts = {}) {
   // a hatchback/saloon: lower body, sloping bonnet, glass cabin with pillars and roof, wheels with alloy rims
@@ -235,7 +218,7 @@ export const MORE_SCENES = {
       const S = new Scene3D('desk', p);
       const day = p.time === 'day';
       if (day) { S.sun(30, 200, 80000, 'SUN'); S.sky(4000, 8000, { sunLux: 80000, groundAlbedo: 0.2 }); } else S.sky(0.01, 0.05, { spd: 'MOON', horSpd: 'HPS' });
-      const wall = S.mat({ albedo: '#e3dfd6' });
+      const wall = S.mat({ albedo: [1, 1, 1], tex: S.tex(plasterTex(21, 0.05)), tint: true, reflectance: (l) => SPEC.whitePaint(l) * (0.92 - 0.06 * Math.max(0, (560 - l) / 160)), rep: [4, 3] });
       const RW = 4000, RD = 4000, RH = 2600, zB = 2500;
       S.floor([0, 0, 500], [RW, RD], S.mat({ albedo: [1, 1, 1], tex: S.tex(woodTex(1024, 1024, '#a27650', 7)), rep: [3, 3], coat: { ior: 1.5, rough: 0.25 } }));
       S.quad([0, RH, 500], [RW, RD], S.mat({ albedo: '#f1efe9' }), FACE_DOWN);
@@ -271,6 +254,18 @@ export const MORE_SCENES = {
       // phone lying face-up: 6.1" OLED, diamond PenTile (≈55 µm pixels)
       if (p.phone !== 'off') S.display([300, 745, 920], [18, 90, 0], { width: 71.5, res: [1179, 2556], tech: 'oled', layout: 'diamond', nits: 500, r: 2, draw: screenContent(p.phone), bezel: 2, depth: 7 });
       else S.box([300, 749, 920], [75, 7, 150], S.mat({ albedo: '#050506', coat: { ior: 1.5, rough: 0.01 } }), [18, 0, 0]);
+      // desk things: a potted plant, books, a pen pot, a notebook and pen, a framed print on the wall
+      S.cyl([-680, 800, 1380], [70, 70], 120, S.mat({ albedo: '#e8e4dc', coat: { ior: 1.5, rough: 0.15 } }), [0, 90, 0]);
+      S.disk([-680, 859, 1380], 66, S.mat({ reflectance: (l) => SPEC.soil(l) * 0.5 }), FACE_UP);
+      sprayCards(S, [-680, 990, 1380], [170, 150, 170], 26, 190, natureMats(S).sprays, rng(9), 0.2);
+      const bookC = ['#7a1f1f', '#1f3d5c', '#d4c9a8', '#2f5a3a'];
+      bookC.forEach((c, i) => S.box([620, 752 + i * 30 + 15, 1420], [240 - i * 12, 28, 170 - i * 8], S.mat({ albedo: c, coat: { ior: 1.5, rough: 0.4 } }), [i * 7 - 10, 0, 0]));
+      S.cyl([700, 800, 1230], [38, 38], 110, S.mat({ kind: 'metal', metal: 'aluminium', rough: 0.35 }), [0, 90, 0], { caps: false });
+      for (let k = 0; k < 5; k++) seg(S, [700 + (k - 2) * 10, 760, 1230 + (k % 2) * 12], [700 + (k - 2) * 22, 900 + k * 6, 1225 + (k % 3) * 15], 4, S.mat({ albedo: ['#1d3f8f', '#111', '#b51e1e', '#e0b21c', '#111'][k], coat: { ior: 1.5, rough: 0.2 } }));
+      S.box([-200, 744, 900], [210, 8, 297], S.mat({ albedo: '#f4f1ea', pattern: { type: 'lines', pitch: 8, wire: 0.5 }, albedo2: '#a8b8d0' }), [12, 0, 0]);
+      seg(S, [-160, 752, 830], [-110, 752, 980], 4, S.mat({ albedo: '#202020', coat: { ior: 1.5, rough: 0.1 } }));
+      S.box([1000, 1500, zB - 8], [700, 520, 16], S.mat({ albedo: '#1b1b1b' }));
+      S.quad([1000, 1500, zB - 17], [640, 460], S.mat({ albedo: [1, 1, 1], tex: S.tex((c, w, h) => drawPhoto(c, w, h, 7), 640, 460), coat: { ior: 1.5, rough: 0.05 } }));
       // office chair back: fine mesh fabric (2.2 mm pitch)
       S.quad([250, 980, 380], [460, 520], S.mat({ albedo: '#2b2c2e', pattern: { type: 'mesh', pitch: 2.2, wire: 0.55, see: true } }));
       S.box([250, 700, 380], [480, 40, 40], plast);
@@ -279,7 +274,7 @@ export const MORE_SCENES = {
       // lights
       S.panel([0, RH - 5, 700], [600, 600], FACE_DOWN, { lumens: day ? 2500 : 3500, spd: 'LED4000', flicker: p.flicker ? { hz: 100, duty: 0.5 } : null });
       if (!day) { S.post(650, 740, 1350, 10, 380, plast); S.lamp([650, 1120, 1300], 25, { lumens: 400, spd: 'LED2700', prof: { dir: [-0.3, -1, -0.2], inner: 40, outer: 65, back: 0.02 } }); }
-      S.view('Desk', [0, 1250, -250], 0, -14);
+      S.view('Desk', [-650, 1350, -150], 22, -16, { focus: 1450 });
       S.view('Monitor close-up (moiré)', [0, 1110, 760], 0, 0, { focus: 600 });
       S.view('Phone screen (sub-pixels)', [300, 960, 880], 0, -80, { focus: 215 });
       S.view('Laptop', [-300, 1050, 500], ...lookAt([-300, 1050, 500], [-640, 850, 1255]));

@@ -79,6 +79,15 @@ export class Scene3D {
   cyl(pos, r, L, mat, rot, extra) { const rr = Array.isArray(r) ? r : [r, r]; return this._obj('cyl', pos, [rr[0], rr[1], L / 2], rot, mat, { caps: true, ...extra }); }
   /** vertical cylinder standing on y0 */
   post(x, y0, z, r, h, mat, extra) { return this.cyl([x, y0 + h / 2, z], r, h, mat, [0, 90, 0], extra); }
+  /**
+   * smooth union of ellipsoids (rendered by sphere tracing): parts [{ c:[x,y,z], r: number|[rx,ry,rz], rot:[yaw,pitch,roll], k: blend (mm), mat }].
+   * Each point takes the material of the nearest part, so e.g. lips blend into skin.
+   */
+  blob(parts, extra = {}) {
+    const P = parts.map((q) => ({ c: q.c, r: Array.isArray(q.r) ? q.r : [q.r, q.r, q.r], R: rotM(...(q.rot || [0, 0, 0])), k: Math.max(0.5, q.k ?? 10), mat: q.mat }));
+    this.objects.push({ shape: 'blob', O: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], mat: P[0].mat, blob: { parts: P }, ...extra });
+    return this.objects.length - 1;
+  }
   /** floor-type quad (facing +Y) */
   floor(pos, size, mat, extra) { return this.quad(pos, size, mat, [0, -90, 0], extra); }
 

@@ -5,7 +5,7 @@
 // libraries): green leaves reflect ~12% at 550 nm, ~4% in the red where chlorophyll absorbs, then jump to ~45% past
 // 700 nm (the "red edge"), so how green foliage looks depends on each camera's IR-cut filter; leaves also transmit
 // light (backlit leaves glow yellow-green). Textures only carry relative variation; the spectra carry the colour.
-import { rng, draw, rotM } from './kit3d.js';
+import { rng, draw, rotM, hex } from './kit3d.js';
 
 const L0 = 380, DL = 20;
 const tab = (v) => (nm) => { const x = (nm - L0) / DL, i = Math.max(0, Math.min(v.length - 2, Math.floor(x))), t = Math.max(0, Math.min(1, x - i)); return v[i] * (1 - t) + v[i + 1] * t; };
@@ -29,6 +29,10 @@ export const SPEC = {
   slate:      tab([0.070, 0.072, 0.074, 0.076, 0.078, 0.079, 0.080, 0.081, 0.082, 0.083, 0.084, 0.085, 0.086, 0.087, 0.088, 0.089, 0.090, 0.091, 0.092, 0.093, 0.094, 0.095]),
   // titanium-white paint: rutile absorbs below ~410 nm
   whitePaint: tab([0.080, 0.180, 0.620, 0.820, 0.860, 0.870, 0.875, 0.878, 0.880, 0.880, 0.880, 0.880, 0.878, 0.876, 0.874, 0.872, 0.870, 0.868, 0.866, 0.864, 0.862, 0.860]),
+  // human skin (light-medium): melanin slope in the blue, haemoglobin "W" at 540/575 nm, high in the red
+  skin:       tab([0.110, 0.125, 0.145, 0.165, 0.185, 0.205, 0.225, 0.235, 0.225, 0.225, 0.255, 0.380, 0.470, 0.505, 0.525, 0.545, 0.560, 0.575, 0.585, 0.595, 0.600, 0.605]),
+  skinDark:   tab([0.040, 0.045, 0.050, 0.056, 0.063, 0.070, 0.078, 0.085, 0.086, 0.090, 0.105, 0.150, 0.195, 0.220, 0.240, 0.258, 0.275, 0.292, 0.308, 0.322, 0.335, 0.345]),
+  lips:       tab([0.080, 0.085, 0.090, 0.095, 0.100, 0.105, 0.110, 0.110, 0.100, 0.100, 0.130, 0.260, 0.360, 0.400, 0.420, 0.440, 0.455, 0.470, 0.480, 0.490, 0.495, 0.500]),
   stone:      tab([0.120, 0.135, 0.150, 0.162, 0.172, 0.180, 0.188, 0.195, 0.202, 0.208, 0.214, 0.220, 0.225, 0.230, 0.234, 0.238, 0.242, 0.246, 0.250, 0.253, 0.256, 0.258]),
 };
 /* eslint-enable no-multi-spaces */
@@ -453,4 +457,76 @@ export function facadeTex2(cols, rows, seed, litFrac = 0.5, wall = '#6d665e', op
     }
   });
   return { albedo, emit, floorH: rh };
+}
+
+// ------------------------------------------------------------------------------------------ people
+/** hair: fine strands (relative brightness), tileable */
+export function hairTex(seed = 3) {
+  const w = 256, R = rng(seed);
+  return draw(w, w, (c) => {
+    c.fillStyle = css([0.6, 0.6, 0.6]); c.fillRect(0, 0, w, w);
+    for (let k = 0; k < 2600; k++) {
+      const x = R() * w, y = R() * w, L = 20 + R() * 60, v = 0.35 + R() * 0.65;
+      c.strokeStyle = css([v, v, v], 0.6); c.lineWidth = 0.6 + R() * 0.8;
+      wrapped(w, w, x, y, L, (X, Y) => { c.beginPath(); c.moveTo(X, Y); c.quadraticCurveTo(X + (R() - 0.5) * 8, Y + L / 2, X + (R() - 0.5) * 6, Y + L); c.stroke(); });
+    }
+  });
+}
+/** an iris (radial fibres, darker limbal ring), pupil in the middle */
+export function irisTex(col = [0.32, 0.2, 0.1], seed = 4) {
+  const w = 128, R = rng(seed);
+  return draw(w, w, (c) => {
+    c.fillStyle = '#ffffff'; c.fillRect(0, 0, w, w);
+    const cx = w / 2;
+    const g = c.createRadialGradient(cx, cx, 4, cx, cx, cx);
+    g.addColorStop(0, css(col.map((q) => q * 1.3))); g.addColorStop(0.75, css(col)); g.addColorStop(0.92, css(col.map((q) => q * 0.4))); g.addColorStop(1, css(col.map((q) => q * 0.3)));
+    c.fillStyle = g; c.beginPath(); c.arc(cx, cx, cx - 1, 0, 7); c.fill();
+    for (let k = 0; k < 220; k++) { const a = R() * Math.PI * 2, r0 = 14 + R() * 10, r1 = 40 + R() * 22; c.strokeStyle = css(col.map((q) => q * (0.6 + R() * 1.0)), 0.5); c.lineWidth = 0.8; c.beginPath(); c.moveTo(cx + Math.cos(a) * r0, cx + Math.sin(a) * r0); c.lineTo(cx + Math.cos(a) * r1, cx + Math.sin(a) * r1); c.stroke(); }
+    c.fillStyle = '#050505'; c.beginPath(); c.arc(cx, cx, 15, 0, 7); c.fill();
+  });
+}
+/**
+ * A head-and-shoulders figure facing −Z, built from ellipsoids with adult proportions (head 230 mm chin to crown).
+ * (x, hy, z) is the head centre. opts: { skin: 'light'|'dark', hair '#rrggbb', shirt '#rrggbb', eyes [r,g,b] }
+ */
+export function addPerson(S, x, hy, z, opts = {}) {
+  const sk = opts.skin === 'dark' ? SPEC.skinDark : SPEC.skin;
+  const skin = S.mat({ reflectance: sk, coat: { ior: 1.4, rough: 0.38 } });
+  const lip = S.mat({ reflectance: opts.skin === 'dark' ? (l) => SPEC.lips(l) * 0.55 : SPEC.lips, coat: { ior: 1.4, rough: 0.18 } });
+  const hairT = S.tex(hairTex(7));
+  const hair = S.mat({ albedo: opts.hair || '#2a1d16', tex: hairT, tint: true, rep: [6, 3], coat: { ior: 1.55, rough: 0.28 } });
+  const brow = S.mat({ albedo: opts.hair || '#2a1d16', tex: hairT, tint: true, rep: [1, 1] });
+  const P = (dx, dy, dz) => [x + dx, hy + dy, z + dz];
+  const part = (c, r, k, mat = skin, rot) => ({ c: P(...c), r, k, mat, rot });
+  // the head as one smooth surface: skull, face, jaw, chin, cheekbones, brow, nose, lips, lids, ears, neck
+  const parts = [
+    part([0, 14, 8], [74, 92, 96], 18), part([0, -26, -12], [56, 74, 68], 18), part([0, -92, -44], [22, 18, 20], 12),
+    part([0, 21, -64], [54, 10, 15], 10), part([0, -8, -78], [7.5, 26, 10], 8, skin, [0, -14, 0]), part([0, -33, -87], [9.5, 9, 10], 5),
+    part([0, -55, -76], [19, 4, 6], 3, lip), part([0, -62, -75], [16.5, 5, 6.5], 3, lip), part([0, -150, 8], [46, 80, 48], 18),
+  ];
+  for (const s of [-1, 1]) {
+    parts.push(part([s * 31, -60, -24], [27, 30, 41], 14), part([s * 37, -14, -47], [22, 16, 21], 12), part([s * 9.5, -37, -80], [6.5, 5.5, 6.5], 4));
+    // eyelids: the upper one just reaches the top of the iris, the lower one its bottom edge
+    parts.push(part([s * 31, 17, -66], [15, 4.5, 9], 2.5, skin, [0, -6, 0]), part([s * 31, -7.5, -66], [14, 3, 8.5], 2.5));
+    parts.push(part([s * 73, -6, 6], [9, 28, 17], 5, skin, [s * 12, 0, 0]));
+  }
+  S.blob(parts);
+  // eyes: sclera, glossy iris + pupil (catchlights come from the real lights), brows
+  const sclera = S.mat({ albedo: '#e8e2d8', coat: { ior: 1.376, rough: 0.02 } });
+  const iris = S.mat({ albedo: [1, 1, 1], tex: S.tex(irisTex(opts.eyes || [0.32, 0.2, 0.1])), coat: { ior: 1.376, rough: 0.0 } });
+  for (const s of [-1, 1]) {
+    const ex = s * 31, ey = 5, ez = -69;
+    S.sphere(P(ex, ey, ez), 12, sclera);
+    S.disk(P(ex, ey, ez - 11.7), 6.2, iris, [0, 0, 0]);
+    S.sphere(P(s * 32, 26, -78), [19, 3.5, 6], brow, [0, 0, -s * 8]);
+  }
+  // hair: a shell over the crown and back, hairline above the forehead
+  S.sphere(P(0, 40, 16), [80, 84, 98], hair);
+  S.sphere(P(0, 10, 32), [79, 92, 84], hair);
+  // shoulders, chest and upper arms in one smooth shirt
+  const sh = hex(opts.shirt || '#2f4a6b');
+  const shirt = S.mat({ albedo: sh, albedo2: sh.map((v) => v * 0.75), pattern: { type: 'weave', pitch: 0.8, wire: 0.4 } });
+  const body = [part([0, -245, 14], [190, 70, 100], 60, shirt), part([0, -420, 20], [175, 190, 105], 60, shirt), part([0, -205, 6], [62, 22, 56], 20, shirt)];
+  for (const s of [-1, 1]) body.push(part([s * 205, -390, 30], [58, 160, 60], 40, shirt, [0, 0, s * 6]));
+  S.blob(body);
 }
