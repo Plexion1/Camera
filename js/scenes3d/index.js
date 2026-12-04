@@ -91,6 +91,7 @@ export const SCENES3D = {
       S.box([(wx0 + wx1) / 2, (RH + wy1) / 2, zB + 60], [wx1 - wx0, RH - wy1, 120], wall);
       S.box([(-RW / 2 + wx0) / 2, 50, zB - 8], [wx0 + RW / 2, 100, 16], skirting); S.box([(wx1 + RW / 2) / 2, 50, zB - 8], [RW / 2 - wx1, 100, 16], skirting); S.box([(wx0 + wx1) / 2, 50, zB - 8], [wx1 - wx0, 100, 16], skirting);
       const glass = S.mat({ kind: 'glass', ior: 1.52, shadowT: 0.84 });
+      S.portal([(wx0 + wx1) / 2, (wy0 + wy1) / 2, zB], [(wx1 - wx0) / 2, 0, 0], [0, (wy1 - wy0) / 2, 0], [0, 0, -1]);
       S.box([(wx0 + wx1) / 2, (wy0 + wy1) / 2, zB + 60], [wx1 - wx0, wy1 - wy0, 6], glass);
       // window frame: perimeter, mullion, transom, and a stone sill inside
       const frame = S.mat({ reflectance: SPEC.whitePaint, coat: { ior: 1.5, rough: 0.3 } });

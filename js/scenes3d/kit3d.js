@@ -28,7 +28,7 @@ export class Scene3D {
   constructor(id, params) {
     this.id = id; this.params = params;
     this.objects = []; this.materials = []; this.textures = []; this.lights = [];
-    this.sun_ = null; this.sky_ = null; this.views = []; this.notes = [];
+    this.sun_ = null; this.sky_ = null; this.views = []; this.notes = []; this.portals = [];
     this.illum = null; this._illumY = 0; this.matCache = new Map();
   }
   // ---------------------------------------------------------------- materials
@@ -177,6 +177,12 @@ export class Scene3D {
   }
 
   /** opts.fit = { center, w, h, margin }: the camera backs off along its view direction until w × h mm fills the frame */
+  /**
+   * Light portal: a window opening (rectangle c ± u ± v, u/v half-extent vectors) through which daylight enters a room;
+   * inward = unit normal pointing into the room. Purely a sampling hint: indirect-light rays are aimed through it as
+   * well as cosine-distributed (multiple importance sampling), so the result is unchanged but far less noisy.
+   */
+  portal(c, u, v, inward) { this.portals.push({ c, u, v, n: norm(inward) }); }
   view(name, pos, yaw, pitch = 0, opts = {}) { this.views.push({ name, pos, yaw, pitch, roll: opts.roll || 0, focus: opts.focus ?? null, efl: opts.efl ?? null, fit: opts.fit || null }); }
 
   build() {
@@ -184,7 +190,7 @@ export class Scene3D {
       type: '3d', id: this.id,
       key: `3d:${this.id}:${JSON.stringify(this.params)}:${Math.random().toString(36).slice(2, 8)}`,
       objects: this.objects, materials: this.materials, textures: this.textures, lights: this.lights,
-      sun: this.sun_, sky: this.sky_, views: this.views, notes: this.notes, depth: this.depth || 0, chart: this.chart || null,
+      sun: this.sun_, sky: this.sky_, portals: this.portals, views: this.views, notes: this.notes, depth: this.depth || 0, chart: this.chart || null,
       illum: this.illum || ILLUMINANTS.D65.spd,
     };
   }

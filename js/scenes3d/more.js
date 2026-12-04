@@ -227,6 +227,7 @@ export const MORE_SCENES = {
       S.quad([0, RH / 2, -1500], [RW, RH], wall, [180, 0, 0]);
       // back wall with a window (x -1800..-400, y 900..2200) and horizontal blinds
       const wx0 = -1800, wx1 = -400, wy0 = 900, wy1 = 2200;
+      S.portal([(wx0 + wx1) / 2, (wy0 + wy1) / 2, zB], [(wx1 - wx0) / 2, 0, 0], [0, (wy1 - wy0) / 2, 0], [0, 0, -1]);
       S.box([(-RW / 2 + wx0) / 2, RH / 2, zB + 50], [wx0 + RW / 2, RH, 100], wall);
       S.box([(wx1 + RW / 2) / 2, RH / 2, zB + 50], [RW / 2 - wx1, RH, 100], wall);
       S.box([(wx0 + wx1) / 2, wy0 / 2, zB + 50], [wx1 - wx0, wy0, 100], wall);

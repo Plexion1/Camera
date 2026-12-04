@@ -10,8 +10,8 @@ import { panelSpectra, layoutFill } from './display.js';
 
 const QUALITY = {
   draft: { N: 512, lambdaStep: 4, spotGrid: 22, ghostGrid: 10, maxSources: 6, SS: 2, gatherStep: 12, gatherRays: 64, bounces: 2, maxBins: 8, maxDepth: 4, nShadow: 4, nRect: 1, bands: 2, nRough: 2 },
-  standard: { N: 1024, lambdaStep: 2, spotGrid: 36, ghostGrid: 14, maxSources: 10, SS: 2, gatherStep: 8, gatherRays: 128, gatherSmooth: 3, bounces: 3, maxBins: 14, maxDepth: 6, nShadow: 8, nRect: 2, bands: 3, nRough: 4 },
-  high: { N: 2048, lambdaStep: 1, spotGrid: 52, ghostGrid: 18, maxSources: 16, SS: 3, gatherStep: 6, gatherRays: 160, bounces: 3, maxBins: 24, maxDepth: 8, nShadow: 12, nRect: 4, bands: 3, nRough: 6 },
+  standard: { N: 1024, lambdaStep: 2, spotGrid: 36, ghostGrid: 14, maxSources: 10, SS: 2, gatherStep: 8, gatherRays: 128, gatherSmooth: 5, bounces: 3, maxBins: 14, maxDepth: 6, nShadow: 8, nRect: 2, bands: 3, nRough: 4 },
+  high: { N: 2048, lambdaStep: 1, spotGrid: 52, ghostGrid: 18, maxSources: 16, SS: 3, gatherStep: 6, gatherRays: 160, gatherSmooth: 5, bounces: 3, maxBins: 24, maxDepth: 8, nShadow: 12, nRect: 4, bands: 3, nRough: 6 },
 };
 
 const hexRGB = (h) => [parseInt(h.slice(1, 3), 16) / 255, parseInt(h.slice(3, 5), 16) / 255, parseInt(h.slice(5, 7), 16) / 255];

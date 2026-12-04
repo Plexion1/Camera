@@ -72,7 +72,20 @@ export function loadScene3D(sc) {
   const sun = sc.sun ? { ...sc.sun, E: Float64Array.from(sc.sun.E), Ld: Float64Array.from(sc.sun.E).map((v) => v / (2 * Math.PI * (1 - sc.sun.cosR))), Y: lumY(sc.sun.E) } : null;
   const sky = sc.sky ? { zen: Float64Array.from(sc.sky.zen), hor: Float64Array.from(sc.sky.hor), gnd: Float64Array.from(sc.sky.gnd), k: sc.sky.k ?? 3 } : null;
   if (sky && sc.sky.clouds) sky.cl = buildClouds(sc.sky.clouds, sun, sky);
-  S = { key: sc.key, objs, mats, textures, lights, sun, sky, bvh: buildBVH(objs), lightObj: new Set(lights.map((l) => l.obj)) };
+  // window portals (sampling hint for indirect daylight): centre, unit axes, half sizes, inward normal, area
+  const portals = (sc.portals || []).map((q) => {
+    const lu = Math.hypot(...q.u), lv = Math.hypot(...q.v);
+    return { c: q.c, uh: q.u.map((x) => x / lu), vh: q.v.map((x) => x / lv), lu, lv, n: q.n, A: 4 * lu * lv };
+  });
+  // portals the sun shines in through (weights ∝ projected area along the sun direction)
+  let sunPortal = null;
+  if (sun && sun.dir[1] > 0 && portals.length) {
+    const w = new Float64Array(portals.length);
+    let sw = 0;
+    portals.forEach((q, i) => { w[i] = q.A * Math.max(0, -(sun.dir[0] * q.n[0] + sun.dir[1] * q.n[1] + sun.dir[2] * q.n[2])); sw += w[i]; });
+    if (sw > 0) { for (let i = 0; i < w.length; i++) w[i] /= sw; sunPortal = { w }; }
+  }
+  S = { key: sc.key, objs, mats, textures, lights, sun, sky, portals, sunPortal, bvh: buildBVH(objs), lightObj: new Set(lights.map((l) => l.obj)) };
   return true;
 }
 function lumY(b) { let y = 0; for (let m = 0; m < M; m++) y += YB[m] * b[m]; return y; }
@@ -675,8 +688,11 @@ function cloudOver(cl, dx, dy, dz, out, smooth) {
   const fwd = (hg / (4 * Math.PI)) * Math.exp(-0.35 * tau) * Math.PI; // single scattering, thin parts only (×π: in E/π units)
   const kSun = ((1 - side) * base + side * lit + fwd) / Math.PI;
   const E = cl.sunE;
+  // with a sun the layer is lit by it plus the clear sky; without one (overcast scenes) the sky luminance given for
+  // the scene already is the overcast's, so the clouds keep it, only a little darker where they are thickest
+  const kAmb = E ? 0.35 + 0.45 * T : 0.8 + 0.4 * T;
   for (let m = 0; m < M; m++) {
-    const Lc = (E ? E[m] * kSun : 0) + cl.amb[m] * (0.35 + 0.45 * T);
+    const Lc = (E ? E[m] * kSun : 0) + cl.amb[m] * kAmb;
     out[m] = out[m] * (1 - alpha) + Lc * alpha;
   }
 }
@@ -1165,30 +1181,151 @@ function sampleGGXRefl(nx, ny, nz, vx, vy, vz, a, u1, u2, ior) {
 
 // ------------------------------------------------------------------------------------------ indirect light (gather)
 /** Multi-bounce diffuse path tracing from a point: returns mean incident radiance E/π (bins) */
+// ---- window portals: which portals face this point, how much each is worth sampling, and the portal pdf of a direction
+const PW = new Float64Array(16);
+function portalWeights(px, py, pz, nx, ny, nz) {
+  const P = S.portals;
+  let sum = 0;
+  for (let i = 0; i < P.length && i < 16; i++) {
+    const q = P[i];
+    const ex = px - q.c[0], ey = py - q.c[1], ez = pz - q.c[2];
+    const h = ex * q.n[0] + ey * q.n[1] + ez * q.n[2]; // height above the portal on the room side
+    let w = 0;
+    if (h > 1) {
+      // corners above this surface's horizon (the rectangle is convex: none above = wholly invisible)
+      let up = 0;
+      for (let k = 0; k < 4; k++) {
+        const su = k & 1 ? 1 : -1, sv = k & 2 ? 1 : -1;
+        const cx = -ex + su * q.lu * q.uh[0] + sv * q.lv * q.vh[0], cy = -ey + su * q.lu * q.uh[1] + sv * q.lv * q.vh[1], cz = -ez + su * q.lu * q.uh[2] + sv * q.lv * q.vh[2];
+        if (cx * nx + cy * ny + cz * nz > 0) up++;
+      }
+      // rough solid angle × visible fraction: only steers how rays are shared between portals
+      const d2 = ex * ex + ey * ey + ez * ez;
+      if (up) w = ((q.A * h) / (Math.sqrt(d2) * (d2 + q.A))) * (up / 4);
+    }
+    PW[i] = w; sum += w;
+  }
+  if (sum > 0) for (let i = 0; i < P.length && i < 16; i++) PW[i] /= sum;
+  return sum;
+}
+function portalPdf(px, py, pz, dx, dy, dz) {
+  const P = S.portals;
+  let pdf = 0;
+  for (let i = 0; i < P.length && i < 16; i++) {
+    if (PW[i] <= 0) continue;
+    const q = P[i];
+    const dn = dx * q.n[0] + dy * q.n[1] + dz * q.n[2];
+    if (dn >= -1e-6) continue; // must head out through the portal
+    const t = ((q.c[0] - px) * q.n[0] + (q.c[1] - py) * q.n[1] + (q.c[2] - pz) * q.n[2]) / dn;
+    if (t <= 0) continue;
+    const hx = px + t * dx - q.c[0], hy = py + t * dy - q.c[1], hz = pz + t * dz - q.c[2];
+    if (Math.abs(hx * q.uh[0] + hy * q.uh[1] + hz * q.uh[2]) > q.lu || Math.abs(hx * q.vh[0] + hy * q.vh[1] + hz * q.vh[2]) > q.lv) continue;
+    pdf += (PW[i] * t * t) / (q.A * -dn);
+  }
+  return pdf;
+}
+
+const HSV = { t: 0, ob: null, lx: 0, ly: 0, lz: 0, face: 0, nx: 0, ny: 0, nz: 0, px: 0, py: 0, pz: 0, mi: -1, m: null };
+function saveH(a, b) { b.t = a.t; b.ob = a.ob; b.lx = a.lx; b.ly = a.ly; b.lz = a.lz; b.face = a.face; b.nx = a.nx; b.ny = a.ny; b.nz = a.nz; b.px = a.px; b.py = a.py; b.pz = a.pz; b.mi = a.mi; b.m = a.m; }
+/**
+ * Solid-angle pdf with which the sun-patch strategy produces direction (dx,dy,dz) whose first hit is the current
+ * hit record H: a uniform point on a sun portal, carried along the sun direction to the first surface. knownVis:
+ * index of the portal already known to light H (the sampled one) — skips its occlusion test.
+ */
+function sunPatchPdf(dx, dy, dz, knownVis) {
+  const sp = S.sunPortal, L = S.sun.dir;
+  const yx = H.px, yy = H.py, yz = H.pz, d = H.t;
+  const cY = Math.abs(H.nx * dx + H.ny * dy + H.nz * dz), cL = Math.abs(H.nx * L[0] + H.ny * L[1] + H.nz * L[2]);
+  if (cY < 1e-6 || cL < 1e-9) return 0;
+  let pdf = 0, saved = false;
+  for (let i = 0; i < S.portals.length; i++) {
+    if (!(sp.w[i] > 0)) continue;
+    const q = S.portals[i];
+    const ln = L[0] * q.n[0] + L[1] * q.n[1] + L[2] * q.n[2];
+    const t = ((q.c[0] - yx) * q.n[0] + (q.c[1] - yy) * q.n[1] + (q.c[2] - yz) * q.n[2]) / ln;
+    if (!(t > 0)) continue;
+    const hx = yx + t * L[0] - q.c[0], hy = yy + t * L[1] - q.c[1], hz = yz + t * L[2] - q.c[2];
+    if (Math.abs(hx * q.uh[0] + hy * q.uh[1] + hz * q.uh[2]) > q.lu || Math.abs(hx * q.vh[0] + hy * q.vh[1] + hz * q.vh[2]) > q.lv) continue;
+    if (i !== knownVis) {
+      if (!saved) { saveH(H, HSV); saved = true; }
+      if (intersect(yx + L[0] * EPS, yy + L[1] * EPS, yz + L[2] * EPS, L[0], L[1], L[2], t - 2 * EPS)) continue;
+    }
+    pdf += (sp.w[i] * cL) / (q.A * -ln);
+  }
+  if (saved) saveH(HSV, H);
+  return (pdf * d * d) / cY;
+}
+
 function gatherAt(px, py, pz, nx, ny, nz, nRays, bounces, seed, out) {
   out.fill(0);
   const ax = Math.abs(nx) < 0.9 ? [1, 0, 0] : [0, 1, 0];
   let tx = ax[1] * nz - ax[2] * ny, ty = ax[2] * nx - ax[0] * nz, tz = ax[0] * ny - ax[1] * nx;
   const tl = Math.hypot(tx, ty, tz); tx /= tl; ty /= tl; tz /= tl;
   const bx = ny * tz - nz * ty, by = nz * tx - nx * tz, bz = nx * ty - ny * tx;
-  const n1 = Math.max(1, Math.round(Math.sqrt(nRays))), n2 = Math.ceil(nRays / n1);
+  // Daylight through a window comes from two small, very bright targets: the sky seen through the opening and the
+  // sun patch it casts into the room. Besides cosine-distributed rays (C), aim rays through the window portals (P)
+  // and at the sun patch (U: portal points carried along the sun direction to the first surface). The strategies are
+  // combined with the balance heuristic, so the result is unbiased; only the noise changes.
+  const usePortals = S.portals.length > 0 && portalWeights(px, py, pz, nx, ny, nz) > 0;
+  const useSun = usePortals && !!S.sunPortal;
+  const nU = useSun ? Math.round(nRays * 0.35) : 0, nP = usePortals ? Math.round(nRays * (useSun ? 0.25 : 0.5)) : 0, nC = nRays - nP - nU;
+  const n1 = Math.max(1, Math.round(Math.sqrt(nC))), n2 = Math.ceil(nC / n1);
+  const m1 = Math.max(1, Math.round(Math.sqrt(nP))), m2 = nP ? Math.ceil(nP / m1) : 0;
+  const k1 = Math.max(1, Math.round(Math.sqrt(nU))), k2 = nU ? Math.ceil(nU / k1) : 0;
+  const nCr = n1 * n2, nPr = m1 * m2, nUr = k1 * k2, nAll = nCr + nPr + nUr;
   const thr = take(), Lr = take(), tmp = take();
   const savedJ = CTX.jit, savedRF = CTX.rowFactor, savedW = CTX.curW;
   CTX.rowFactor = null; CTX.curW = 1;
-  let cnt = 0;
-  for (let a = 0; a < n1; a++) for (let b = 0; b < n2; b++) {
-    const h = hash32(seed * 9781 + a * 131 + b * 7);
-    const u1 = (a + rnd(h)) / n1, u2 = (b + rnd(h ^ 0x9e3779b9)) / n2;
-    // cosine-weighted direction
-    const r = Math.sqrt(u1), ph = 2 * Math.PI * u2, zc = Math.sqrt(Math.max(0, 1 - u1));
-    let dx = r * Math.cos(ph) * tx + r * Math.sin(ph) * bx + zc * nx, dy = r * Math.cos(ph) * ty + r * Math.sin(ph) * by + zc * ny, dz = r * Math.cos(ph) * tz + r * Math.sin(ph) * bz + zc * nz;
+  for (let s = 0; s < nAll; s++) {
+    const tech = s < nCr ? 0 : s < nCr + nPr ? 1 : 2;
+    const si = tech === 0 ? s : tech === 1 ? s - nCr : s - nCr - nPr, cols = tech === 0 ? n2 : tech === 1 ? m2 : k2;
+    const a = Math.floor(si / cols), b = si % cols;
+    const h = hash32(seed * 9781 + a * 131 + b * 7 + tech * 0x5bd1e995);
+    let dx, dy, dz, cosP, ud = 0, pick = -1;
+    if (tech === 0) {
+      const u1 = (a + rnd(h)) / n1, u2 = (b + rnd(h ^ 0x9e3779b9)) / n2;
+      // cosine-weighted direction
+      const r = Math.sqrt(u1), ph = 2 * Math.PI * u2, zc = Math.sqrt(Math.max(0, 1 - u1));
+      dx = r * Math.cos(ph) * tx + r * Math.sin(ph) * bx + zc * nx; dy = r * Math.cos(ph) * ty + r * Math.sin(ph) * by + zc * ny; dz = r * Math.cos(ph) * tz + r * Math.sin(ph) * bz + zc * nz;
+      cosP = zc;
+    } else {
+      // pick a portal by weight, then a stratified point on it
+      const W = tech === 1 ? PW : S.sunPortal.w;
+      let r = rnd(h ^ 0x27d4eb2f), i = 0;
+      while (i < S.portals.length - 1 && (r >= W[i] || !(W[i] > 0))) { r -= W[i]; i++; }
+      const q = S.portals[i];
+      const su = (2 * (a + rnd(h))) / (tech === 1 ? m1 : k1) - 1, sv = (2 * (b + rnd(h ^ 0x9e3779b9))) / cols - 1;
+      let qx = q.c[0] + su * q.lu * q.uh[0] + sv * q.lv * q.vh[0], qy = q.c[1] + su * q.lu * q.uh[1] + sv * q.lv * q.vh[1], qz = q.c[2] + su * q.lu * q.uh[2] + sv * q.lv * q.vh[2];
+      if (tech === 2) {
+        // follow the sunbeam through this point of the window to the surface it lands on
+        const L = S.sun.dir;
+        if (!intersect(qx, qy, qz, -L[0], -L[1], -L[2])) continue;
+        qx = H.px; qy = H.py; qz = H.pz; pick = i;
+      }
+      dx = qx - px; dy = qy - py; dz = qz - pz;
+      ud = Math.hypot(dx, dy, dz); dx /= ud; dy /= ud; dz /= ud;
+      cosP = dx * nx + dy * ny + dz * nz;
+      if (cosP <= 1e-6) continue; // target below this surface's horizon: contributes nothing
+    }
     let ox = px + nx * EPS, oy = py + ny * EPS, oz = pz + nz * EPS;
-    thr.fill(1);
-    cnt++;
-    let passes = 0;
+    let passes = 0, first = true, w0 = 0;
     for (let bnc = 0; bnc < bounces; bnc++) {
       CTX.jit = [rnd(h + 17 * bnc), rnd(h + 31 * bnc + 5)];
-      if (!intersect(ox, oy, oz, dx, dy, dz)) {
+      const hit = intersect(ox, oy, oz, dx, dy, dz);
+      if (first) {
+        // MIS weight (balance heuristic) of this direction, from the pdfs of all strategies
+        first = false;
+        let pu = 0;
+        if (hit && nUr) {
+          if (tech === 2 && Math.abs(H.t - ud) > 1e-3 * ud + 0.5) break; // the sunlit point is hidden from here
+          pu = sunPatchPdf(dx, dy, dz, pick);
+        }
+        const pp = nPr ? portalPdf(px, py, pz, dx, dy, dz) : 0;
+        w0 = (nAll * cosP) / (nCr * cosP + Math.PI * (nPr * pp + nUr * pu));
+        if (!(w0 > 0)) break;
+        thr.fill(w0);
+      }
+      if (!hit) {
         skyRadiance(dx, dy, dz, tmp, false);
         for (let k = 0; k < M; k++) out[k] += thr[k] * tmp[k];
         break;
@@ -1227,11 +1364,11 @@ function gatherAt(px, py, pz, nx, ny, nz, nRays, bounces, seed, out) {
       const rr = Math.sqrt(u3), pp = 2 * Math.PI * u4, zz = Math.sqrt(Math.max(0, 1 - u3));
       dx = rr * Math.cos(pp) * sx + rr * Math.sin(pp) * cx + zz * hx; dy = rr * Math.cos(pp) * sy + rr * Math.sin(pp) * cy + zz * hy; dz = rr * Math.cos(pp) * sz + rr * Math.sin(pp) * cz + zz * hz;
       ox = qx + hx * EPS; oy = qy + hy * EPS; oz = qz + hz * EPS;
-      if (maxOf(thr) < 0.01) break;
+      if (maxOf(thr) < 0.01 * w0) break;
     }
   }
   CTX.jit = savedJ; CTX.rowFactor = savedRF; CTX.curW = savedW;
-  for (let k = 0; k < M; k++) out[k] /= cnt;
+  for (let k = 0; k < M; k++) out[k] /= nAll;
   sp -= 3;
   return out;
 }
